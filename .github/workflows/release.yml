@@ -200,7 +200,8 @@ jobs:
             [ -f vendor/toolchain/bin/.llvm-patches ] ||
               cat kernel/patches/llvm/*.patch | sha256sum | cut -d' ' -f1 > vendor/toolchain/bin/.llvm-patches
           else
-            kernel/build.sh toolchain
+            echo "Building wasm-ld with $(nproc) parallel jobs"
+            JOBS="$(nproc)" kernel/build.sh toolchain
           fi
       - name: Save toolchain
         if: steps.toolchain.outputs.cache-hit != 'true'
