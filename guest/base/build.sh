@@ -69,6 +69,8 @@ mkdir -p "$stage/bin" "$out/base-apk"
 # as one archive and warns about apk's own pax headers.
 tar -xzf "$dl/$BUSYBOX_STATIC_APK" -C "$out/base-apk" bin/busybox.static 2>/dev/null
 install -m 755 "$out/base-apk/bin/busybox.static" "$stage/bin/busybox"
+echo "busybox: $(stat -c %s "$stage/bin/busybox") bytes"
+
 rm -rf "$out/base-apk"
 # Every applet as a relative link in /bin, so /run/kw-lower/bin works after
 # the switch whatever the distro has in /bin. The names come from busybox's
@@ -189,3 +191,4 @@ else
 	cp "$out/base-test.cpio" "$out/base.cpio"
 fi
 echo "initramfs: $out/base.cpio ($(du -k --apparent-size "$out/base.cpio" | cut -f1) KiB, $(gzip -9c "$out/base.cpio" | wc -c | awk '{ printf "%d", $1 / 1024 }') KiB gzipped)"
+echo "initramfs bytes: $(stat -c %s "$out/base.cpio")"
