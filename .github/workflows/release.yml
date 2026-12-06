@@ -292,7 +292,7 @@ jobs:
         env:
           KW_SMP: "1" # the bundle must carry the SMP patch
         run: |
-          echo "Building diskimage build with $(nproc) parallel jobs"
+          echo "Building diskimage build with parallel jobs (info)"
           JOBS="$(nproc)" kernel/build.sh datadisk
           JOBS="$(nproc)" kernel/build.sh base
           ls -l vendor/build/bundle/unkernel.wasm vendor/build/initramfs/base.cpio vendor/build/initramfs/base-test.cpio
@@ -304,7 +304,7 @@ jobs:
       # id from it. Network only for the pinned downloads.
       - name: Build the distro images
         run: |
-          echo "Building distro build with $(nproc) parallel jobs"
+          echo "Building distro build with parallel jobs (info)"
           JOBS="$(nproc)" kernel/build.sh distro 2>&1 | tee distro.log
           if grep -q "has no apt cache" distro.log; then
             echo "::error::the Debian image was built without apt's cache"
@@ -347,7 +347,8 @@ jobs:
       - name: Build the Vulkan translator
         run: |
           rustup target add wasm32-unknown-unknown
-          vk/build.sh naga
+          echo "Parallelising the Cargo naga build"
+          CARGO_BUILD_JOBS="$(nproc)" vk/build.sh naga
           ls -l vendor/build/vk/kwvk-naga.wasm
 
       - name: Save downloads
