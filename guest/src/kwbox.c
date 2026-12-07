@@ -9,12 +9,12 @@
  *
  *   kwbox TOOL [ARG...]   run TOOL: tty (kwtty.c), 9p (kw9p.c), vsock
  *                         (kwvsock.c), shm (kwshm.c), wasi (kwwasi.c), cmd
- *                         (kwcmd.c), hotplug (kwhotplug.c), vtest
- *                         (gl/bridge/vtest-bridge.c, the guest GL
- *                         forwarder: vtest clients to the host),
- *                         with argv[0] and the process name (comm) the
- *                         program's own (kwtty, ..., vtest-bridge), so ps,
- *                         top and pidof tell the tools apart and their
+ *                         (kwcmd.c), hotplug (kwhotplug.c), optionally
+ *                         vtest (gl/bridge/vtest-bridge.c, the guest GL
+ *                         forwarder: vtest clients to the host), when built
+ *                         without KW_NO_GL; with argv[0] and the process
+ *                         name (comm) the program's own (kwtty, ..., vtest-bridge),
+ *                         so ps, top and pidof tell the tools apart and their
  *                         messages keep their names
  *   /usr/lib/kw/kwwasi    kwwasi: binfmt_misc's interpreter for WASI
  *                         programs (/usr/lib/kw/rc registers this path,
@@ -49,15 +49,19 @@
 #endif
 
 typedef int tool_main(int argc, char **argv);
-tool_main kwtty_main, kw9p_main, kwvsock_main, kwshm_main, kwwasi_main, kwcmd_main, kwhotplug_main, vtest_bridge_main;
-
+tool_main kwtty_main, kw9p_main, kwvsock_main, kwshm_main, kwwasi_main, kwcmd_main, kwhotplug_main;
+#ifndef KW_NO_GL
+tool_main vtest_bridge_main;
+#endif
 /* kwbox's name for each, and the program's own (argv[0], comm). */
 static const struct { const char *name, *prog; tool_main *main; } tools[] = {
 	{ "tty", "kwtty", kwtty_main }, { "9p", "kw9p", kw9p_main },
 	{ "vsock", "kwvsock", kwvsock_main }, { "shm", "kwshm", kwshm_main },
 	{ "wasi", "kwwasi", kwwasi_main }, { "cmd", "kwcmd", kwcmd_main },
 	{ "hotplug", "kwhotplug", kwhotplug_main },
+#ifndef KW_NO_GL
 	{ "vtest", "vtest-bridge", vtest_bridge_main },
+#endif
 };
 
 static uint32_t le32(const unsigned char *p)
@@ -123,6 +127,10 @@ int main(int argc, char **argv)
 	}
 	if (argc >= 2 && !strcmp(argv[1], "growfs"))
 		return growfs_main(argc - 1, argv + 1);
+#ifndef KW_NO_GL
 	fprintf(stderr, "usage: kwbox TOOL [ARG...], TOOL one of tty 9p vsock shm wasi cmd vtest growfs\n");
+#else
+	fprintf(stderr, "usage: kwbox TOOL [ARG...], TOOL one of tty 9p vsock shm wasi cmd growfs\n");
+#endif
 	return 2;
 }
