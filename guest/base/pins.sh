@@ -9,7 +9,7 @@ BUSYBOX_STATIC_URL="https://dl-cdn.alpinelinux.org/alpine/v$BUSYBOX_ALPINE/main/
 BUSYBOX_STATIC_SHA256=965777e06b94bf11981d5f4ecdfcd577879f4b0dda544294d1dd3f72b217bc75
 # RAF: standalone BusyBox applets from pkgforge-dev, wget with TLS support
 BUSYBOX_AARCH_ARCHIVE="busybox-singlebin-aarch64-linux.tar.xz"
-BUSYBOX_AARCH_URL="https://github.com/robang74/busybox-static/releases/download/1.38.0/busybox-multibins-aarch64-linux.tar.xz"
+BUSYBOX_AARCH_URL="https://github.com/robang74/busybox-static/releases/download/1.38.0/$BUSYBOX_AARCH_ARCHIVE"
 BUSYBOX_AARCH_SHA256=40fdc7c349b4e4091f7eb7d610054621e0f93744d7d18db01be1f4855ddee3ef
 CA_BUNDLE_FILE="cacert.pem"
 CA_BUNDLE_URL="https://curl.se/ca/cacert.pem"
