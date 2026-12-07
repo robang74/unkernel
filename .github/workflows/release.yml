@@ -249,9 +249,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            echo "Building vendor build with $(nproc) parallel jobs"
-            JOBS="$(nproc)" vendor/build/kernel
-            JOBS="$(nproc)" vendor/build/kernel-smp
+            vendor/build/kernel
+            vendor/build/kernel-smp
           key: kernel-out-${{ steps.keys.outputs.clang }}-${{ hashFiles('kernel/patches/linux/**', 'kernel/tools/fake-llvm/**') }}-${{ hashFiles('src/**', 'include/**', 'build.zig', 'build.zig.zon', 'kernel/build.sh') }}
           restore-keys: kernel-out-${{ steps.keys.outputs.clang }}-${{ hashFiles('kernel/patches/linux/**', 'kernel/tools/fake-llvm/**') }}-
 
@@ -290,9 +289,8 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            echo "Building kernel build with $(nproc) parallel jobs"
-            JOBS="$(nproc)" vendor/build/kernel
-            JOBS="$(nproc)" vendor/build/kernel-smp
+            vendor/build/kernel
+            vendor/build/kernel-smp
           key: ${{ steps.kernel-out.outputs.cache-primary-key }}
 
       # The distro images' build runs the SDK from source (the Debian image
