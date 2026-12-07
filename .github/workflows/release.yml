@@ -477,6 +477,41 @@ jobs:
         if: needs.guard.outputs.smoke_tests == 'true'
         run: pnpm test:distro
 
+      # RAF: reducing the size of the Linux kernel artifacts
+      #      STATUS=experimental, it requires even more testing
+      # The build procedure require debug, but at running time?
+      - name: Strip DWARF from lowered kernel modules
+        if: true
+        run: |
+          wasm_opt=vendor/toolchain/binaryen/bin/wasm-opt
+          [ -x "$wasm_opt" ] || {
+            echo "::error::wasm-opt not found at $wasm_opt"
+            exit 1
+          }
+          "$wasm_opt" --help | grep -q -- '--strip-dwarf' || {
+            echo "::error::pinned wasm-opt does not support --strip-dwarf"
+            exit 1
+          }
+          for f in \
+            vendor/build/kernel/vmlinux32.wasm \
+            vendor/build/kernel-smp/vmlinux32.wasm; do
+            [ -s "$f" ] || {
+              echo "::error::kernel module missing or empty: $f"
+              exit 1
+            }
+            before=$(stat -c %s "$f")
+            tmp="$f.strip.tmp"
+            rm -f "$tmp"
+            "$wasm_opt" "$f" --strip-dwarf -o "$tmp"
+            [ -s "$tmp" ] || {
+              echo "::error::stripping produced an empty module: $f"
+              exit 1
+            }
+            after=$(stat -c %s "$tmp")
+            echo "$f: $before -> $after bytes (saved $((before - after)) bytes)"
+            mv "$tmp" "$f"
+          done
+
       - name: Build the package
         env:
           VERSION: ${{ needs.guard.outputs.version }}
