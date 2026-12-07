@@ -67,9 +67,9 @@ rm -rf "$stage" "$out/base-apk"
 mkdir -p "$stage/bin" "$out/base-apk"
 # An apk is gzipped tar segments (signature, control, data); tar reads them
 # as one archive and warns about apk's own pax headers.
-tar -xJf "$dl/$BUSYBOX_AARCH_ARCHIVE" -C "$out/base-apk" busybox 2>/dev/null
+tar -xJf "$dl/$BUSYBOX_AARCH_ARCHIVE" -C "$out/base-apk" ./busybox
 install -m 755 "$out/base-apk/busybox" "$stage/bin/busybox"
-echo "busybox: $(stat -c %s "$stage/bin/busybox") bytes"
+echo "stat busybox: $(stat -c %s "$stage/bin/busybox") bytes"
 
 rm -rf "$out/base-apk"
 # Every applet as a relative link in /bin, so /run/kw-lower/bin works after
