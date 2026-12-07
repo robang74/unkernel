@@ -9,21 +9,21 @@
 #
 # Runs:
 #   - manually from main: creates v<package.json version>-<YYMMDD>-<commit>
-#     and publishes a release; uncheck "release" for a build-only smoke run.
+#     and publishes a release; uncheck "release" for a build-only run.
 #   - on a pushed v* tag that points at a commit on main: publishes that tag.
 #   - any other ref is refused before a build or cache is touched.
 #
 # The bundle is self-contained: it includes the base initramfs, the data-disk
 # template and (when built from the same tree) the patch to the SMP kernel.
-# The distro images are separate optional assets and are not part of this
-# release.
+# Debian and Alpine images are separate optional assets and are not part of
+# this release.
 #
 # Caches are restored and saved explicitly, so expensive steps survive a
 # failure later in the job:
 #   toolchain  patched wasm-ld; key: LLVM commit and kernel/patches/llvm
 #   linux-src  patched Linux source; key: base commit and kernel patches
 #   kernel-out UP and SMP kernel build directories
-#   downloads  base-build downloads; no Debian/Alpine build inputs
+#   downloads  base-build downloads; no distro-image or renderer build inputs
 #   zig       kwemu build cache
 
 name: Base only
@@ -129,19 +129,28 @@ jobs:
     env:
       # Keep the test programs in base-test.cpio, not in the released base.cpio.
       KW_RELEASE: "1"
+      # These optional guest GPU components belong to the distro image path,
+      # not the base-only kernel release. Their defaults remain enabled for
+      # regular distro/GPU builds outside this workflow.
+      KW_GL: "0"
+      KW_VK: "0"
+      KW_VA: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Prepare build and test logs
+        run: mkdir -p logs
       - name: Install clang 22 and host tools
         run: |
           sudo install -d -m 0755 /etc/apt/keyrings
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
           echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" |
             sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
-          sudo apt-get update -q
+          sudo apt-get update -q 2>&1 | tee logs/apt-update.log
           sudo apt-get install -y -q --no-install-recommends \
-            clang-22 lld-22 llvm-22 cmake ninja-build flex bison bc m4 e2fsprogs patch meson pkg-config
+            clang-22 lld-22 llvm-22 cmake ninja-build flex bison bc m4 e2fsprogs patch meson pkg-config \
+            2>&1 | tee logs/host-tools.log
           echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -154,7 +163,7 @@ jobs:
           package-manager-cache: false
 
       - name: Check prerequisites
-        run: ./setup.sh --check
+        run: ./setup.sh --check 2>&1 | tee logs/prerequisites.log
 
       - name: Cache keys
         id: keys
@@ -221,8 +230,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: vendor/downloads
-          key: downloads-base-${{ hashFiles('kernel/tools/env.sh', 'kernel/build.sh', 'guest/build.sh', 'guest/base/**', 'guest/lib/**', 'guest/tools/**', 'vk/icd/**', 'va/**') }}
-          restore-keys: downloads-base-
+          key: downloads-baseonly-${{ hashFiles('kernel/tools/env.sh', 'kernel/build.sh', 'guest/build.sh', 'guest/base/**', 'guest/lib/**', 'guest/tools/**') }}
+          restore-keys: downloads-baseonly-
 
       # Exact key only: build.sh never re-applies the series on an existing
       # kw-arm64-user branch, so a tree with other patches must not be restored.
@@ -255,8 +264,8 @@ jobs:
       # CPU instead and hand build.sh the library.
       - name: Build kwemu
         run: |
-          zig build -Dkwemu-jit=true -Dcpu=baseline
-          zig build -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline --prefix vendor/build/kwemu-smp
+          zig build -Dkwemu-jit=true -Dcpu=baseline 2>&1 | tee logs/kwemu-up.log
+          zig build -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline --prefix vendor/build/kwemu-smp 2>&1 | tee logs/kwemu-smp.log
 
       # RAF: speed-up the building by Zig
       - name: Save Zig build cache, pre-build
@@ -277,8 +286,9 @@ jobs:
           KWEMU_SMP: ${{ github.workspace }}/vendor/build/kwemu-smp/lib/libkwemu.a
         run: |
           echo "Building kernels with $(nproc) parallel jobs"
-          JOBS="$(nproc)" kernel/build.sh kernel
-          JOBS="$(nproc)" kernel/build.sh smp
+          JOBS="$(nproc)" kernel/build.sh kernel 2>&1 | tee logs/kernel-up.log
+          JOBS="$(nproc)" kernel/build.sh smp 2>&1 | tee logs/kernel-smp.log
+
       - name: Save the kernel source tree
         if: steps.linux-src.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -295,8 +305,54 @@ jobs:
             vendor/build/kernel-smp
           key: ${{ steps.kernel-out.outputs.cache-primary-key }}
 
-      # The distro images' build runs the SDK from source (the Debian image
-      # boots on the base bundle at build time: guest/tools/vm-run.ts).
+      # Keep the original lowered modules with DWARF for local diagnosis. The
+      # release bundle may use stripped copies, but the workflow artifact keeps
+      # both forms so a failed smoke test can be investigated with symbols.
+      - name: Save unstripped kernel modules for debugging
+        if: always()
+        run: |
+          mkdir -p debug/build
+          copy_if_present() {
+            [ -s "$1" ] && cp -p "$1" "$2" || true
+          }
+          copy_if_present vendor/build/kernel/vmlinux32.wasm debug/build/vmlinux32-up.unstripped.wasm
+          copy_if_present vendor/build/kernel-smp/vmlinux32.wasm debug/build/vmlinux32-smp.unstripped.wasm
+      # Strip only the lowered modules that go into the bundle. This is after
+      # saving the cache, so the reusable kernel build remains fully debuggable.
+      - name: Strip DWARF from lowered kernel modules
+        if: needs.guard.outputs.strip_symbols == 'true'
+        run: |
+          wasm_opt=vendor/toolchain/binaryen/bin/wasm-opt
+          [ -x "$wasm_opt" ] || {
+            echo "::error::wasm-opt not found at $wasm_opt"
+            exit 1
+          }
+          help_output="$("$wasm_opt" --help 2>&1 || true)"
+          if ! grep -Fq -- '--strip-dwarf' <<< "$help_output"; then
+            echo "::error::pinned wasm-opt does not support --strip-dwarf"
+            exit 1
+          fi
+          for f in \
+            vendor/build/kernel/vmlinux32.wasm \
+            vendor/build/kernel-smp/vmlinux32.wasm; do
+            [ -s "$f" ] || {
+              echo "::error::kernel module missing or empty: $f"
+              exit 1
+            }
+            before=$(stat -c %s "$f")
+            tmp="$f.strip.tmp"
+            rm -f "$tmp"
+            "$wasm_opt" "$f" --strip-dwarf -o "$tmp" 2>&1 | tee -a logs/strip-dwarf.log
+            [ -s "$tmp" ] || {
+              echo "::error::stripping produced an empty module: $f"
+              exit 1
+            }
+            after=$(stat -c %s "$tmp")
+            echo "$f: $before -> $after bytes (saved $((before - after)) bytes)"
+            mv "$tmp" "$f"
+          done
+      # The base bundle carries the data-disk template. No distro images or
+      # image-specific SDK builds are needed for this release.
       - name: Build the data-disk template and base bundle
         env:
           KW_SMP: "1" # the bundle must carry the SMP patch
@@ -307,6 +363,53 @@ jobs:
           test -s vendor/build/bundle/unkernel.wasm
           test -s vendor/build/initramfs/base.cpio
           test -s vendor/build/initramfs/base-test.cpio
+          # Verify that the guest GL bridge/profile and optional Vulkan and
+          # VA-API drivers are absent from the base initramfs, not merely from
+          # the release's top-level asset list.
+          python3 - vendor/build/initramfs/base.cpio <<'PY'
+          import sys
+          path = sys.argv[1]
+          data = open(path, "rb").read()
+          entries = {}
+          pos = 0
+          while pos + 110 <= len(data):
+              header = data[pos:pos + 110]
+              if header[:6] != b"070701":
+                  raise SystemExit(f"{path}: invalid newc cpio header at offset {pos}")
+              size = int(header[54:62], 16)
+              namesize = int(header[94:102], 16)
+              start = pos + 110
+              end_name = start + namesize
+              if end_name > len(data) or namesize < 1:
+                  raise SystemExit(f"{path}: invalid cpio name at offset {pos}")
+              name = data[start:end_name - 1].decode("utf-8")
+              content = (end_name + 3) & ~3
+              end_content = content + size
+              if end_content > len(data):
+                  raise SystemExit(f"{path}: truncated cpio entry {name}")
+              if name == "TRAILER!!!":
+                  break
+              entries[name] = data[content:end_content]
+              pos = (end_content + 3) & ~3
+          else:
+              raise SystemExit(f"{path}: missing TRAILER!!!")
+          forbidden = {
+              "kw/layer/etc/profile.d/kw-gl.sh",
+              "kw/layer/usr/lib/kw/libvulkan_kw.so",
+              "kw/layer/usr/share/vulkan/icd.d/kw_icd.json",
+              "kw/layer/usr/lib/aarch64-linux-gnu/dri/kw_drv_video.so",
+              "kw/layer/usr/lib/aarch64-linux-gnu/dri/virtio_gpu_drv_video.so",
+          }
+          present = sorted(forbidden.intersection(entries))
+          if present:
+              raise SystemExit("GPU components found in base.cpio: " + ", ".join(present))
+          kwbox = entries.get("kw/layer/usr/bin/kwbox")
+          if kwbox is None:
+              raise SystemExit("base.cpio: kwbox is missing")
+          if b"vtest" in kwbox or b"vtest-bridge" in kwbox:
+              raise SystemExit("base.cpio: guest GL vtest bridge remains in kwbox")
+          print("ok: no guest GL bridge/profile, Vulkan ICD or VA-API driver in base.cpio")
+          PY
           ls -lh vendor/build/bundle/unkernel.wasm vendor/build/initramfs/base.cpio vendor/build/initramfs/base-test.cpio
           sha256sum vendor/build/bundle/unkernel.wasm
 
@@ -316,61 +419,143 @@ jobs:
         with:
           path: vendor/downloads
           key: ${{ steps.downloads.outputs.cache-primary-key }}
-
-      # These tests boot the base bundle with the separate test initramfs;
-      # no distro image is required.
-      - name: kwtest (JIT)
-        if: needs.guard.outputs.smoke_tests == 'true'
-        run: |
-          node js/cli.ts --timeout 600 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
-            --append "console=hvc0 rdinit=/usr/bin/kwtest" </dev/null | tee kwtest.log
-          grep -q 'kwtest: 0 failure(s)' kwtest.log
-
-      - name: kwtest (no JIT)
-        if: needs.guard.outputs.smoke_tests == 'true'
-        run: |
-          node js/cli.ts --timeout 900 --no-jit --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
-            --append "console=hvc0 rdinit=/usr/bin/kwtest" </dev/null | tee kwtest.log
-          grep -q 'kwtest: 0 failure(s)' kwtest.log
-
-      - name: kwtest (SMP, 2 CPUs)
-        if: needs.guard.outputs.smoke_tests == 'true'
-        run: |
-          node js/cli.ts --timeout 900 --smp 2 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
-            --append "console=hvc0 rdinit=/usr/bin/kwtest" </dev/null | tee kwtest.log
-          grep -q 'kwtest: 0 failure(s)' kwtest.log
-
-      # The arm64 user ABI without a libc (guest/src/test/abitest.c), on the
-      # UP kernel and on the SMP kernel with 2 CPUs.
-      - name: abitest (UP and SMP)
-        if: needs.guard.outputs.smoke_tests == 'true'
-        run: |
-          for cpus in 1 2; do
-            node js/cli.ts --timeout 300 --smp "$cpus" --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
-              --append "console=hvc0 rdinit=/usr/bin/abitest" </dev/null | tee abitest.log
-            grep -q 'abitest: 0 failure(s)' abitest.log
-          done
-
-      - name: Package the base release
+      # Prepare the exact public payload before smoke tests. If a test fails,
+      # this same candidate plus the debug files is uploaded as a workflow
+      # artifact for local reproduction; it is not publicly released.
+      - name: Pack the base-only release
         run: |
           mkdir -p out
           cp vendor/build/bundle/unkernel.wasm out/
           (cd out && sha256sum unkernel.wasm > SHA256SUMS)
+          test -s out/unkernel.wasm
+          test -s out/SHA256SUMS
+          extra="$(find out -mindepth 1 ! -type f -print -quit)"
+          if [ -n "$extra" ] || find out -maxdepth 1 -type f ! -name 'unkernel.wasm' ! -name 'SHA256SUMS' -print -quit | grep -q .; then
+            echo "::error::unexpected file or directory in the base-only release payload: ${extra:-see out/}"
+            exit 1
+          fi
           ls -lh out
           cat out/SHA256SUMS
-
+      # These tests boot the base bundle with the separate test initramfs;
+      # no distro image, SDK package or separate GPU renderer is required.
+      # Run every test even when an earlier one fails, so the uploaded
+      # diagnostics contain the whole smoke-test run.
+      - name: Run the base smoke-test suite
+        if: needs.guard.outputs.smoke_tests == 'true'
+        run: |
+          set -euo pipefail
+          failures=0
+          run_test() {
+            local name="$1" expected="$2" log="logs/${1}.log" rc=0
+            shift 2
+            echo "::group::$name"
+            set +e
+            "$@" </dev/null 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            if (( rc != 0 )); then
+              echo "::error::$name exited with status $rc"
+              failures=$((failures + 1))
+            elif [[ -n "$expected" ]] && ! grep -Fq -- "$expected" "$log"; then
+              echo "::error::$name did not report '$expected'"
+              failures=$((failures + 1))
+            else
+              echo "ok: $name"
+            fi
+            echo "::endgroup::"
+          }
+          run_test kwtest-jit 'kwtest: 0 failure(s)' \
+          node js/cli.ts --timeout 600 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+              --append "console=hvc0 rdinit=/usr/bin/kwtest"
+          run_test kwtest-no-jit 'kwtest: 0 failure(s)' \
+          node js/cli.ts --timeout 900 --no-jit --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+              --append "console=hvc0 rdinit=/usr/bin/kwtest"
+          run_test kwtest-smp 'kwtest: 0 failure(s)' \
+            node js/cli.ts --timeout 900 --cpus 2 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+              --append "console=hvc0 rdinit=/usr/bin/kwtest"
+          # The arm64 user ABI without a libc (guest/src/test/abitest.c), on
+          # the UP kernel and on the SMP kernel with 2 CPUs.
+          run_test abitest-up 'abitest: 0 failure(s)' \
+            node js/cli.ts --timeout 300 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+              --append "console=hvc0 rdinit=/usr/bin/abitest"
+          run_test abitest-smp 'abitest: 0 failure(s)' \
+            node js/cli.ts --timeout 300 --cpus 2 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+              --append "console=hvc0 rdinit=/usr/bin/abitest"
+          if (( failures != 0 )); then
+            echo "::error::$failures smoke test(s) failed; the candidate and logs will be uploaded, but no public release will be made"
+            exit 1
+          fi
+          echo "all base smoke tests passed"
+      # Always collect enough to reproduce the base tests locally, including
+      # the test initramfs and the lowered UP/SMP modules used by kernel tests.
+      - name: Collect local debugging files
+        if: always()
+        run: |
+          mkdir -p out debug/logs debug/build
+          cp -a logs/. debug/logs/ 2>/dev/null || true
+          copy_if_present() {
+            local src="$1" dst="$2"
+            [ -s "$src" ] || return 0
+            mkdir -p "$(dirname "$dst")"
+            cp -p "$src" "$dst"
+          }
+          copy_if_present vendor/build/bundle/unkernel.wasm debug/build/unkernel.wasm
+          copy_if_present vendor/build/initramfs/base.cpio debug/build/base.cpio
+          copy_if_present vendor/build/initramfs/base-test.cpio debug/build/base-test.cpio
+          copy_if_present vendor/build/kernel/vmlinux32.wasm debug/build/vmlinux32-up.wasm
+          copy_if_present vendor/build/kernel-smp/vmlinux32.wasm debug/build/vmlinux32-smp.wasm
+          copy_if_present vendor/build/kernel/.config debug/build/kernel-up.config
+          copy_if_present vendor/build/kernel-smp/.config debug/build/kernel-smp.config
+          {
+            echo "Unkernel base-only release candidate diagnostics"
+            echo "commit: $GITHUB_SHA"
+            echo "ref: $GITHUB_REF"
+            echo "version: ${{ needs.guard.outputs.version }}"
+            echo "smoke tests requested: ${{ needs.guard.outputs.smoke_tests }}"
+            echo "strip kernel DWARF: ${{ needs.guard.outputs.strip_symbols }}"
+            echo "guest GPU options: KW_GL=0 KW_VK=0 KW_VA=0"
+            echo
+            echo "If packaging completed, out/ contains the exact public release candidate."
+            echo "debug/build/ contains the bundle, test initramfs and both stripped and unstripped UP/SMP modules when available."
+            echo "debug/logs/ contains the build and smoke-test logs."
+            echo
+            echo "From the repository root at this commit, with Node.js 26 installed:"
+            echo "  node js/cli.ts --kernel debug/build/unkernel.wasm --initrd debug/build/base-test.cpio --append 'console=hvc0 rdinit=/usr/bin/kwtest' </dev/null"
+            echo "  node js/cli.ts --no-jit --kernel debug/build/unkernel.wasm --initrd debug/build/base-test.cpio --append 'console=hvc0 rdinit=/usr/bin/kwtest' </dev/null"
+            echo "  node js/cli.ts --cpus 2 --kernel debug/build/unkernel.wasm --initrd debug/build/base-test.cpio --append 'console=hvc0 rdinit=/usr/bin/kwtest' </dev/null"
+            echo "  node js/cli.ts --kernel debug/build/unkernel.wasm --initrd debug/build/base-test.cpio --append 'console=hvc0 rdinit=/usr/bin/abitest' </dev/null"
+            echo "  node js/cli.ts --cpus 2 --kernel debug/build/unkernel.wasm --initrd debug/build/base-test.cpio --append 'console=hvc0 rdinit=/usr/bin/abitest' </dev/null"
+            echo
+            echo "See debug/logs/ for the corresponding CI output."
+          } > debug/README.txt
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "ref: $GITHUB_REF"
+            echo "strip kernel DWARF: ${{ needs.guard.outputs.strip_symbols }}"
+            echo "guest GPU options: KW_GL=0 KW_VK=0 KW_VA=0"
+            clang --version | head -1 || true
+            zig version || true
+            node --version || true
+          } > debug/build-info.txt 2>&1
+      # Upload even after a smoke-test or build failure. The release job below
+      # has an ordinary success dependency on this job, so a failed suite can
+      # never publish a public GitHub release.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
-          name: baseonly
-          path: out/
-          if-no-files-found: error
-
-  # Every step can run again ("Re-run failed jobs"): the tag, the npm
-  # version and the GitHub release are each skipped when they exist.
+          name: baseonly-candidate-${{ needs.guard.outputs.version }}
+          path: |
+            out/
+            debug/
+          if-no-files-found: warn
+          retention-days: 30
+  # Every step can run again ("Re-run failed jobs"): the tag and the GitHub
+  # release are each skipped when they exist.
   release:
-    name: Tag and publish the base on GitHub
+    name: Tag and publish the base-only GitHub release
     needs: [guard, build]
-    if: needs.guard.outputs.release == 'true'
+    # A failed build or smoke-test suite must never reach public publishing.
+    if: needs.guard.outputs.release == 'true' && needs.build.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -386,11 +571,24 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: baseonly
-          path: out
-
+          name: baseonly-candidate-${{ needs.guard.outputs.version }}
+          path: artifact
+      - name: Verify the base-only release payload
+        run: |
+          test -s artifact/out/unkernel.wasm
+          test -s artifact/out/SHA256SUMS
+          (cd artifact/out && sha256sum -c SHA256SUMS)
+          extra="$(find artifact/out -mindepth 1 ! -type f -print -quit)"
+          if [ -z "$extra" ]; then
+            extra="$(find artifact/out -maxdepth 1 -type f ! -name 'unkernel.wasm' ! -name 'SHA256SUMS' -print -quit)"
+          fi
+          if [ -n "$extra" ]; then
+            echo "::error::unexpected public release asset: $extra"
+            exit 1
+          fi
       # A pushed tag exists already; a manual release creates it here, on the
-      # commit that was built.
+      # commit that was built. This step is reached only after all smoke tests
+      # passed (build is a required job dependency).
       - name: Create the tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -408,13 +606,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ needs.guard.outputs.version }}
         run: |
-          # gh uploads the assets to a draft and publishes it after the last
-          # one: a run cut off in between leaves a draft without some of them.
+          # A new release is created with both payload files at once; gh keeps
+          # it a draft while uploading and publishes it only after the upload.
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             have="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
-            for f in out/*; do
-              grep -qxF "$(basename "$f")" <<<"$have" || gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY"
+            # Replace same-named assets and remove stale SDK/GPU/image assets
+            # that may have been attached by the previous full-image workflow.
+            for f in artifact/out/*; do
+              gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY" --clobber
             done
+            while IFS= read -r asset; do
+              [ -n "$asset" ] || continue
+              if [ ! -e "artifact/out/$asset" ]; then
+                gh release delete-asset "$TAG" "$asset" --repo "$GITHUB_REPOSITORY" --yes
+              fi
+            done <<< "$have"
+            actual="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | LC_ALL=C sort)"
+            expected="$(printf '%s\n' SHA256SUMS unkernel.wasm | LC_ALL=C sort)"
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::release $TAG does not contain exactly the base-only assets"
+              printf 'expected:\n%s\nactual:\n%s\n' "$expected" "$actual"
+              exit 1
+            fi
             if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ]; then
               gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
             fi
@@ -429,5 +642,5 @@ jobs:
             notes="**Full Changelog**: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commits/$TAG"
           fi
           echo "$notes"
-          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" \
+          gh release create "$TAG" artifact/out/* --repo "$GITHUB_REPOSITORY" \
             --latest --verify-tag --notes "$notes" --title "$TAG"
