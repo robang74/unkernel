@@ -25,7 +25,8 @@
 #   kernel-out UP and SMP kernel build directories
 #   downloads  base-build downloads; no Debian/Alpine build inputs
 #   zig       kwemu build cache
-name: Base release
+
+name: Base only
 
 on:
   push:
