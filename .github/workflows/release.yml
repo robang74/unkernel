@@ -56,9 +56,9 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: Tag this commit v<version>-<YYMMDD>-<commit> and publish a GitHub release (unchecked = smoke run)
+        description: Tag this commit and publish a GitHub release (unchecked = smoke run)
         type: boolean
-        default: true
+        default: false
       smoke_tests:
         description: Run smoke tests for an internal build (releases always run them)
         type: boolean

@@ -36,7 +36,7 @@ on:
       release:
         description: Tag this commit and publish a GitHub release (unchecked = build only)
         type: boolean
-        default: true
+        default: false
       smoke_tests:
         description: Run base smoke tests for a build-only run (releases always run them)
         type: boolean
