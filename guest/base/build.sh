@@ -67,8 +67,8 @@ rm -rf "$stage" "$out/base-apk"
 mkdir -p "$stage/bin" "$out/base-apk"
 # An apk is gzipped tar segments (signature, control, data); tar reads them
 # as one archive and warns about apk's own pax headers.
-tar -xJf "$dl/$BUSYBOX_AARCH_ARCHIVE" -C "$out/base-apk" bin/busybox 2>/dev/null
-install -m 755 "$out/base-apk/bin/busybox" "$stage/bin/busybox"
+tar -xJf "$dl/$BUSYBOX_AARCH_ARCHIVE" -C "$out/base-apk" busybox 2>/dev/null
+install -m 755 "$out/base-apk/busybox" "$stage/bin/busybox"
 echo "busybox: $(stat -c %s "$stage/bin/busybox") bytes"
 
 rm -rf "$out/base-apk"
