@@ -639,8 +639,13 @@ jobs:
         with:
           name: release-candidate-${{ needs.guard.outputs.version }}
           path: |
-            out/
-            debug/
+            out/*.json
+            out/unkernel.tgz
+            debug/build/vmlinux32-*p.wasm
+            debug/build/base.cpio
+            debug/build/*.config
+            debug/logs/
+            debug/*.txt
           if-no-files-found: warn
           retention-days: 30
   # Every step can run again ("Re-run failed jobs"): the tag, the npm
