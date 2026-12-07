@@ -1,0 +1,740 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+#
+# Release: build everything from source except the Debian and Alpine images:
+# the patched wasm-ld, the UP and SMP kernels, the data-disk template, the
+# self-contained base bundle unkernel.wasm, the guest GL renderer (gl/wasm,
+# virgl.wasm) and the guest Vulkan translator (vk/naga, kwvk-naga.wasm).
+# Build the SDK/npm package, the page assets and their checksums as usual.
+#
+# The release contains:
+#   unkernel.tgz       the complete SDK/npm package (no distro image)
+#   unkernel.wasm      the base bundle: kernel, base initramfs, data disk and
+#                      the SMP patch
+#   distros.json       the matching ABI/base index, with no distro entries
+#   virgl.mjs/.wasm   the guest GL renderer
+#   kwvk-naga.wasm     the guest Vulkan translator
+#   THIRD-PARTY.md     third-party notices
+#   unkernel-up.wasm and unkernel-smp.wasm, split from the bundle for the page
+#   <file>.wasm.gz     a deterministic gzip copy of every .wasm asset
+#   page.json          the page's release manifest (its distro list is empty)
+#   SHA256SUMS         checksums of every release asset above
+#
+# Debian and Alpine .erofs/.ext4 images, their ids and their build inputs are
+# deliberately neither built nor packed. The SDK and page still support the
+# base shell; the page's distro selector offers only "None (base shell)".
+#
+# Runs:
+#   - manually from main: creates v<package.json version>-<YYMMDD>-<commit>
+#     and publishes a release; uncheck "release" for a build-only run.
+#   - on a pushed v* tag that points at a commit on main: publishes that tag.
+#   - any other ref is refused before a build or cache is touched.
+#
+# The bundle is self-contained: it includes the base initramfs, the data-disk
+# template and (when built from the same tree) the patch to the SMP kernel.
+# Distro images are separate optional assets and are not part of this release.
+#
+# Caches are restored and saved explicitly, so expensive steps survive a
+# failure later in the job:
+#   toolchain  patched wasm-ld; key: LLVM commit and kernel/patches/llvm
+#   linux-src  patched Linux source; key: base commit and kernel patches
+#   kernel-out UP and SMP kernel build directories
+#   downloads  base, GL and Vulkan build downloads; no distro build inputs
+#   gl         the guest GL renderer build
+#   vk         the guest Vulkan translator build
+#   zig        kwemu build cache
+#   pnpm       by its setup action
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Tag this commit and publish a GitHub release (unchecked = build only)
+        type: boolean
+        default: true
+      smoke_tests:
+        description: Run base smoke tests for a build-only run (releases always run them)
+        type: boolean
+        default: false
+      strip_symbols:
+        description: Strip DWARF symbols from the UP and SMP kernel modules before packaging
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: base4gpu-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  guard:
+    name: Check the ref and select the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      release: ${{ steps.check.outputs.release }}
+      smoke_tests: ${{ steps.check.outputs.smoke_tests }}
+      strip_symbols: ${{ steps.check.outputs.strip_symbols }}
+    steps:
+      - name: Refuse refs that are not main or a tag on main; pick the version
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_INPUT: ${{ inputs.release }}
+          SMOKE_TESTS_INPUT: ${{ inputs.smoke_tests }}
+          STRIP_SYMBOLS_INPUT: ${{ inputs.strip_symbols }}
+        run: |
+          case "$GITHUB_REF" in
+          refs/heads/main)
+            base="$(gh api "repos/$GITHUB_REPOSITORY/contents/package.json?ref=$GITHUB_SHA" \
+              -H "Accept: application/vnd.github.raw" | jq -r .version)"
+            date="$(date -u -d "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq .commit.committer.date)" +%y%m%d)"
+            # One prerelease identifier (hyphens do not split it), so a commit
+            # like 0123456 is fine, and same-base versions sort by date.
+            version="$base-$date-${GITHUB_SHA::7}"
+            release="${RELEASE_INPUT:-true}"
+            if [ "$release" = true ]; then
+              smoke_tests=true
+            else
+              smoke_tests="${SMOKE_TESTS_INPUT:-false}"
+            fi
+            strip_symbols="${STRIP_SYMBOLS_INPUT:-true}"
+            if [ "$release" = true ] && gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" --silent 2>/dev/null; then
+              echo "::error::tag v$version exists already: this commit has been released"
+              exit 1
+            fi
+            ;;
+          refs/tags/v*)
+            # "identical" or "behind": the tagged commit is main or an ancestor of it.
+            status="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)"
+            case "$status" in
+            identical | behind) ;;
+            *) echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main (compare: $status)"; exit 1 ;;
+            esac
+            version="${GITHUB_REF_NAME#v}"
+            release=true
+            smoke_tests=true
+            strip_symbols=true
+            ;;
+          *) echo "::error::releases run only from main or a v* tag on main, not $GITHUB_REF"; exit 1 ;;
+          esac
+          # semver (the version in package.json plus the generated prerelease suffix).
+          n='(0|[1-9][0-9]*)' id='(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)'
+          [[ "$version" =~ ^$n\.$n\.$n(-$id(\.$id)*)?(\+[0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*)?$ ]] ||
+            { echo "::error::$version is not a semver version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "smoke_tests=$smoke_tests" >> "$GITHUB_OUTPUT"
+          echo "strip_symbols=$strip_symbols" >> "$GITHUB_OUTPUT"
+          echo "ok: $GITHUB_REF ($GITHUB_SHA), $([ "$release" = true ] && echo release || echo build-only), smoke tests $([ "$smoke_tests" = true ] && echo enabled || echo skipped), version $version"
+
+  build:
+    name: Build, package and smoke-test
+    needs: guard
+    # Set RELEASE_RUNNER to a larger runner when one is available.
+    runs-on: ${{ vars.RELEASE_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 240
+    env:
+      # Keep the test programs in base-test.cpio, not in the released base.cpio.
+      KW_RELEASE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare build and test logs
+        run: mkdir -p logs
+      - name: Install clang 22 and host tools
+        run: |
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" |
+            sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            clang-22 lld-22 llvm-22 cmake ninja-build flex bison bc m4 e2fsprogs patch meson pkg-config
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          cache: true
+
+      - name: Check prerequisites
+        run: ./setup.sh --check
+      - name: Cache keys
+        id: keys
+        run: |
+          {
+            echo "linux=$(sed -n 's/^LINUX_BASE=//p' kernel/build.sh)"
+            echo "llvm=$(sed -n 's/^LLVM_COMMIT=//p' kernel/build.sh)"
+            echo "clang=$(clang --version | head -1 | sha256sum | cut -c1-16)"
+            echo "gl=$(printf '%s\n' "$(meson --version)" "$(ninja --version)" | sha256sum | cut -c1-16)"
+            echo "rust=$(rustc --version | sha256sum | cut -c1-16)"
+          } >> "$GITHUB_OUTPUT"
+
+      # RAF: this should faster the Linux kernel compilation by Zig
+      - name: Restore Zig build cache
+        id: zig
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .zig-cache
+            zig-out
+            vendor/build/kwemu-smp
+          key: zig-${{ runner.os }}-0.16.0-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**', 'include/**') }}-jit-atomics
+          restore-keys: |
+            zig-${{ runner.os }}-0.16.0-
+
+      # Patched wasm-ld. With vendor/toolchain/bin/wasm-ld present and its
+      # stamp (.llvm-patches) matching kernel/patches/llvm, build.sh skips
+      # the toolchain step; lld is linked statically against LLVM.
+      # The key leaves out the clang version: apt.llvm.org rebuilds change
+      # it often, and which clang compiled the linker does not matter.
+      - name: Restore toolchain
+        id: toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/build/lld22/bin/lld
+            vendor/toolchain/bin
+          key: toolchain-${{ runner.os }}-${{ steps.keys.outputs.llvm }}-${{ hashFiles('kernel/patches/llvm/**') }}
+          # Legacy key only, but with the same LLVM commit and patch series.
+          restore-keys: toolchain-${{ runner.os }}-${{ steps.keys.outputs.llvm }}-${{ steps.keys.outputs.clang }}-${{ hashFiles('kernel/patches/llvm/**') }}
+      # A toolchain cached before build.sh stamped it has no stamp, and the
+      # kernel build would rebuild it from scratch (no LLVM source or build
+      # directory is cached). The key hashes the same patches, so stamp it
+      # here (build.sh's llvm_patches_sum).
+      - name: Build the patched wasm-ld
+        run: |
+          if [ -x vendor/toolchain/bin/wasm-ld ]; then
+            echo "restored from ${{ steps.toolchain.outputs.cache-matched-key }}"
+            [ -f vendor/toolchain/bin/.llvm-patches ] ||
+              cat kernel/patches/llvm/*.patch | sha256sum | cut -d' ' -f1 > vendor/toolchain/bin/.llvm-patches
+          else
+            echo "Building wasm-ld with $(nproc) parallel jobs"
+            JOBS="$(nproc)" kernel/build.sh toolchain 2>&1 | tee logs/wasm-ld.log
+          fi
+
+      - name: Save toolchain
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/build/lld22/bin/lld
+            vendor/toolchain/bin
+          key: ${{ steps.toolchain.outputs.cache-primary-key }}
+      - name: Restore build downloads
+        id: downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/downloads
+          # Base, GL and Vulkan pins only: no guest/distro images or their inputs.
+          key: downloads-baseonly-${{ hashFiles('kernel/tools/env.sh', 'kernel/build.sh', 'guest/build.sh', 'guest/base/**', 'guest/lib/**', 'guest/tools/**', 'gl/wasm/**', 'vk/**', 'va/**') }}
+          restore-keys: downloads-baseonly-
+
+      # Exact key only: build.sh never re-applies the series on an existing
+      # kw-arm64-user branch, so a tree with other patches must not be restored.
+      - name: Restore the kernel tree
+        id: linux-src
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/src/linux-wasm-kernel
+          key: linux-src-${{ steps.keys.outputs.linux }}-${{ hashFiles('kernel/patches/linux/**') }}
+
+      # Only from a build of the same tree (same patches, clang and fake-llvm
+      # wrapper), so file times order correctly and Kbuild rebuilds incrementally.
+      - name: Restore the kernel build
+        id: kernel-out
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/build/kernel
+            vendor/build/kernel-smp
+          key: kernel-out-${{ steps.keys.outputs.clang }}-${{ hashFiles('kernel/patches/linux/**', 'kernel/tools/fake-llvm/**') }}-${{ hashFiles('src/**', 'include/**', 'build.zig', 'build.zig.zon', 'kernel/build.sh') }}
+          restore-keys: |
+            kernel-out-${{ steps.keys.outputs.clang }}-${{ hashFiles('kernel/patches/linux/**', 'kernel/tools/fake-llvm/**') }}-
+      - name: Drop a kernel build that does not match the source tree
+        if: steps.linux-src.outputs.cache-hit != 'true'
+        run: rm -rf vendor/build/kernel vendor/build/kernel-smp
+
+      # build.sh would run `zig build` itself, whose native artifacts (unused
+      # here) target the runner's CPU, and hosted runners vary in CPU model,
+      # which invalidates that part of the zig cache. Build for a baseline
+      # CPU instead and hand build.sh the library.
+      - name: Build kwemu
+        run: |
+          zig build -Dkwemu-jit=true -Dcpu=baseline
+          zig build -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline --prefix vendor/build/kwemu-smp
+
+      # RAF: speed-up the building by Zig
+      - name: Save Zig build cache, pre-build
+        if: steps.zig.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .zig-cache
+            zig-out
+            vendor/build/kwemu-smp
+          key: ${{ steps.zig.outputs.cache-primary-key }}
+
+      # Both kernels of the one tree: the bundle carries the UP kernel and a
+      # patch to the SMP one (kernel/build.sh, bundle.mjs --smp).
+      - name: Build the UP and SMP kernels
+        env:
+          KWEMU: ${{ github.workspace }}/zig-out/lib/libkwemu.a
+          KWEMU_SMP: ${{ github.workspace }}/vendor/build/kwemu-smp/lib/libkwemu.a
+        run: |
+          echo "Building kernels with $(nproc) parallel jobs"
+          JOBS="$(nproc)" kernel/build.sh kernel 2>&1 | tee logs/kernel-up.log
+          JOBS="$(nproc)" kernel/build.sh smp 2>&1 | tee logs/kernel-smp.log
+      - name: Save the kernel source tree
+        if: steps.linux-src.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/src/linux-wasm-kernel
+          key: ${{ steps.linux-src.outputs.cache-primary-key }}
+
+      - name: Save the kernel build
+        if: steps.kernel-out.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/build/kernel
+            vendor/build/kernel-smp
+          key: ${{ steps.kernel-out.outputs.cache-primary-key }}
+      - name: Install npm dependencies
+        run: pnpm install --frozen-lockfile 2>&1 | tee logs/pnpm-install.log
+
+      # The template first: the base bundle carries it.
+      - name: Build the data-disk template and base bundle
+        env:
+          KW_SMP: "1" # the bundle must carry the SMP patch
+        run: |
+          echo "Building data-disk template and base bundle with $(nproc) parallel jobs"
+          JOBS="$(nproc)" kernel/build.sh datadisk 2>&1 | tee logs/datadisk.log
+          JOBS="$(nproc)" kernel/build.sh base 2>&1 | tee logs/base.log
+          test -s vendor/build/bundle/unkernel.wasm
+          test -s vendor/build/initramfs/base.cpio
+          test -s vendor/build/initramfs/base-test.cpio
+          ls -lh vendor/build/bundle/unkernel.wasm vendor/build/initramfs/base.cpio vendor/build/initramfs/base-test.cpio
+          sha256sum vendor/build/bundle/unkernel.wasm
+
+      # A base-only release still carries distros.json because page.json and
+      # the SDK use it to identify the bundle's ABI and base id. An empty list
+      # means "None (base shell)"; no Debian/Alpine image is built or included.
+      - name: Write and validate the empty distro index
+        run: |
+          rm -rf vendor/build/distro
+          mkdir -p vendor/build/distro
+          guest/build.sh index 2>&1 | tee logs/distro-index.log
+          cat vendor/build/distro/distros.json
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const j = JSON.parse(fs.readFileSync('vendor/build/distro/distros.json', 'utf8'));
+          const header = fs.readFileSync('include/kw_emu.h', 'utf8');
+          const match = /^#define KW_ABI_VERSION (\d+)$/m.exec(header);
+          const fail = (m) => { console.error(`::error::distros.json: ${m}`); process.exit(1); };
+          if (!match) fail('KW_ABI_VERSION is missing from include/kw_emu.h');
+          if (j.abi !== Number(match[1])) fail(`abi ${j.abi}, include/kw_emu.h has ${match[1]}`);
+          if (!j.base) fail('no base id');
+          if (!Array.isArray(j.distros) || j.distros.length !== 0) fail(`expected no distro images, got ${j.distros?.length ?? 'no index'}`);
+          console.log(`ok: abi ${j.abi}, base ${j.base}, no distro images`);
+          NODE
+      # The guest GL renderer the package carries (dist/virgl.mjs and
+      # virgl.wasm): emscripten and virglrenderer, both pinned (gl/wasm/pins.sh;
+      # emscripten goes into the downloads cache).
+      - name: Restore GL renderer build
+        id: gl-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/build/gl-wasm
+            vendor/src/virglrenderer-wasm
+          key: gl-${{ runner.os }}-${{ steps.keys.outputs.gl }}-${{ hashFiles('gl/wasm/**', 'gl/patches/virglrenderer/**') }}
+      - name: Build the GL renderer
+        run: |
+          gl/wasm/build.sh 2>&1 | tee logs/gl-renderer.log
+          ls -lh vendor/build/gl-wasm/virgl.mjs vendor/build/gl-wasm/virgl.wasm
+      # RAF: caching the GL renderer build for speeding up release process
+      - name: Save GL renderer build
+        if: steps.gl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/build/gl-wasm
+            vendor/src/virglrenderer-wasm
+          key: ${{ steps.gl-cache.outputs.cache-primary-key }}
+      # The guest Vulkan translator's SPIR-V to WGSL translator the package
+      # carries (dist/kwvk-naga.wasm): naga for wasm32, its crates pinned by
+      # vk/naga/Cargo.lock. The base above carries the ICD built by vk/build.sh
+      # icd (Zig and the Vulkan headers pinned in vk/pins.sh).
+      - name: Restore Vulkan translator build
+        id: vk-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/build/vk/naga-target
+            vendor/build/vk/kwvk-naga.wasm
+          key: vk-naga-${{ runner.os }}-${{ steps.keys.outputs.rust }}-${{ hashFiles('vk/naga/**') }}
+      - name: Build the Vulkan translator
+        run: |
+          rustup target add wasm32-unknown-unknown
+          echo "Parallelising the Cargo naga build"
+          CARGO_BUILD_JOBS="$(nproc)" vk/build.sh naga 2>&1 | tee logs/vulkan-translator.log
+          ls -lh vendor/build/vk/kwvk-naga.wasm
+      # RAF: caching the Vulkan translator build for speeding up release process
+      - name: Save Vulkan translator build
+        if: steps.vk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/build/vk/naga-target
+            vendor/build/vk/kwvk-naga.wasm
+          key: ${{ steps.vk-cache.outputs.cache-primary-key }}
+      - name: Save build downloads
+        if: steps.downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/downloads
+          key: ${{ steps.downloads.outputs.cache-primary-key }}
+      # RAF: reducing the size of the Linux kernel artifacts
+      #      STATUS=experimental, it requires even more testing
+      # The build procedure requires debug, but at running time?
+      - name: Strip DWARF from lowered kernel modules
+        if: needs.guard.outputs.strip_symbols == 'true'
+        run: |
+          wasm_opt=vendor/toolchain/binaryen/bin/wasm-opt
+          [ -x "$wasm_opt" ] || {
+            echo "::error::wasm-opt not found at $wasm_opt"
+            exit 1
+          }
+          "$wasm_opt" --help | grep -q -- '--strip-dwarf' || {
+            echo "::error::pinned wasm-opt does not support --strip-dwarf"
+            exit 1
+          }
+          for f in \
+            vendor/build/kernel/vmlinux32.wasm \
+            vendor/build/kernel-smp/vmlinux32.wasm; do
+            [ -s "$f" ] || {
+              echo "::error::kernel module missing or empty: $f"
+              exit 1
+            }
+            before=$(stat -c %s "$f")
+            tmp="$f.strip.tmp"
+            rm -f "$tmp"
+            "$wasm_opt" "$f" --strip-dwarf -o "$tmp" 2>&1 | tee -a logs/strip-dwarf.log
+            [ -s "$tmp" ] || {
+              echo "::error::stripping produced an empty module: $f"
+              exit 1
+            }
+            after=$(stat -c %s "$tmp")
+            echo "$f: $before -> $after bytes (saved $((before - after)) bytes)"
+            mv "$tmp" "$f"
+          done
+      # The SDK package carries the base bundle, GL renderer and Vulkan
+      # translator. The distro images are fetched separately by tag and are
+      # absent from this release; the base shell works without them.
+      - name: Build the SDK/package
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          npm pkg set version="$VERSION"
+          pnpm build 2>&1 | tee logs/package-build.log
+          ls -lh dist/*.wasm
+          cmp dist/unkernel.wasm vendor/build/bundle/unkernel.wasm
+          cmp dist/virgl.wasm vendor/build/gl-wasm/virgl.wasm
+          cmp dist/kwvk-naga.wasm vendor/build/vk/kwvk-naga.wasm
+      # Prepare every public release asset before smoke tests. If a test fails,
+      # this same candidate plus the test logs and kernels is uploaded as a
+      # workflow artifact for local reproduction; it is not publicly released.
+      - name: Pack the release assets
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          mkdir -p out
+          # A fixed name; the version is inside package.json and in the tag.
+          npm_pack="$(npm pack --pack-destination out | tail -n 1)"
+          test -n "$npm_pack"
+          mv "out/$npm_pack" out/unkernel.tgz
+          if tar -tzf out/unkernel.tgz | grep -E '\.(erofs|ext4|tar|cpio)$'; then
+            echo "::error::the npm package carries a distro image or initramfs"
+            exit 1
+          fi
+          size=$(stat -c %s out/unkernel.tgz)
+          echo "npm package: $size bytes packed, $(tar -tzvf out/unkernel.tgz | awk '{ s += $3 } END { print s }') unpacked"
+          if [ "$size" -gt 20000000 ]; then
+            echo "::error::the npm package is $size bytes (more than 20 MB)"
+            exit 1
+          fi
+          cp vendor/build/bundle/unkernel.wasm vendor/build/distro/distros.json \
+            vendor/build/gl-wasm/virgl.mjs vendor/build/gl-wasm/virgl.wasm \
+            vendor/build/vk/kwvk-naga.wasm THIRD-PARTY.md out/
+          node web/scripts/page-assets.ts out --tag "v$VERSION" 2>&1 | tee logs/page-assets.log
+          for f in unkernel-up.wasm unkernel-smp.wasm unkernel-up.wasm.gz unkernel-smp.wasm.gz page.json; do
+            [ -s "out/$f" ] || { echo "::error::no $f (the bundle must carry the SMP patch)"; exit 1; }
+          done
+          for f in out/*.wasm; do
+            [ -s "$f.gz" ] || { echo "::error::no gzip copy for $f"; exit 1; }
+          done
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const d = JSON.parse(fs.readFileSync('out/distros.json', 'utf8'));
+          const p = JSON.parse(fs.readFileSync('out/page.json', 'utf8'));
+          if (!Array.isArray(d.distros) || d.distros.length !== 0) throw new Error('distros.json must list no images');
+          if (!Array.isArray(p.distros) || p.distros.length !== 0) throw new Error('page.json must list no images');
+          NODE
+          if find out -maxdepth 1 -type f \( -name '*.erofs' -o -name '*.ext4' -o -name '*.tar' -o -name '*.cpio' -o -name '*.id' \) -print -quit | grep -q .; then
+            echo "::error::a distro image or build-only image file was packed"
+            exit 1
+          fi
+          ls -lh out
+          (cd out && sha256sum -- * > SHA256SUMS)
+          cat out/SHA256SUMS
+      # These tests boot the base bundle with the separate test initramfs;
+      # no distro image is required. The API suite skips tests marked Alpine
+      # when alpine.erofs is absent. Run each test even when an earlier one
+      # fails, so the uploaded diagnostics contain the whole smoke-test run.
+      - name: Run the smoke-test suite
+        if: needs.guard.outputs.smoke_tests == 'true'
+        env:
+          KPATCH_UP: ${{ github.workspace }}/vendor/build/kernel/vmlinux32.wasm
+          KPATCH_SMP: ${{ github.workspace }}/vendor/build/kernel-smp/vmlinux32.wasm
+        run: |
+          set -euo pipefail
+          failures=0
+          run_test() {
+            local name="$1" expected="$2" log="logs/${1}.log" rc=0
+            shift 2
+            echo "::group::$name"
+            set +e
+            "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            if (( rc != 0 )); then
+              echo "::error::$name exited with status $rc"
+              failures=$((failures + 1))
+            elif [[ -n "$expected" ]] && ! grep -Fq -- "$expected" "$log"; then
+              echo "::error::$name did not report '$expected'"
+              failures=$((failures + 1))
+            else
+              echo "ok: $name"
+            fi
+            echo "::endgroup::"
+          }
+          run_test kwtest-jit 'kwtest: 0 failure(s)' \
+            node js/cli.ts --timeout 600 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+              --append "console=hvc0 rdinit=/usr/bin/kwtest" </dev/null
+          run_test kwtest-nojit 'kwtest: 0 failure(s)' \
+            node js/cli.ts --timeout 900 --no-jit --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+              --append "console=hvc0 rdinit=/usr/bin/kwtest" </dev/null
+          run_test kwtest-smp 'kwtest: 0 failure(s)' \
+            node js/cli.ts --timeout 900 --smp 2 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+              --append "console=hvc0 rdinit=/usr/bin/kwtest" </dev/null
+          for cpus in 1 2; do
+            run_test "abitest-${cpus}cpu" 'abitest: 0 failure(s)' \
+              node js/cli.ts --timeout 300 --smp "$cpus" --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+                --append "console=hvc0 rdinit=/usr/bin/abitest" </dev/null
+          done
+          run_test typecheck '' pnpm typecheck
+          run_test typecheck-web '' pnpm typecheck:web
+          run_test kernel-patch-tests '' pnpm test:kpatch
+          run_test sdk-tty '' pnpm test:tty
+          run_test sdk-http '' pnpm test:http
+          run_test sdk-9p '' pnpm test:9p
+          run_test sdk-jit '' pnpm test:jit
+          # This downloader suite uses local fixtures, not the distro images.
+          run_test sdk-distro-fetch '' pnpm test:distro-fetch
+          # The page must accept a local base bundle with an empty distro
+          # directory, while retaining the separately built GL and Vulkan files.
+          run_test page-base-only '' env KW_LOCAL=1 node --input-type=module -e '
+            import { pageSource } from "./web/scripts/kernel.ts";
+            const page = await pageSource(false);
+            if (page.kernel.tag !== "local" || page.distros.length !== 0)
+              throw new Error("expected local base shell with no distro images");
+            if (!page.gl || !page.vk)
+              throw new Error("expected the GL renderer and Vulkan translator to remain available");
+            console.log("ok: base shell, GL renderer and Vulkan translator");
+          '
+          # The package API suite uses the built package; distro-specific tests
+          # are skipped automatically because no Alpine image was built.
+          run_test package-cli 'kwtest: 0 failure(s)' \
+            node dist/cli.mjs --timeout 600 --kernel dist/unkernel.wasm --initrd vendor/build/initramfs/base-test.cpio \
+              --append "console=hvc0 rdinit=/usr/bin/kwtest" </dev/null
+          run_test package-api '' env UNKERNEL_DIST=1 node --test test/api.test.ts
+          if (( failures != 0 )); then
+            echo "::error::$failures smoke test(s) failed; the candidate and logs will be uploaded, but no public release will be made"
+            exit 1
+          fi
+          echo "all smoke tests passed"
+      # Always collect enough to reproduce the base tests locally, including
+      # the test initramfs and the lowered UP/SMP modules used by kernel tests.
+      - name: Collect local debugging files
+        if: always()
+        run: |
+          mkdir -p debug/logs debug/build
+          cp -a logs/. debug/logs/ 2>/dev/null || true
+          copy_if_present() {
+            local src="$1" dst="$2"
+            [ -s "$src" ] || return 0
+            mkdir -p "$(dirname "$dst")"
+            cp -p "$src" "$dst"
+          }
+          copy_if_present vendor/build/bundle/unkernel.wasm debug/build/unkernel.wasm
+          copy_if_present vendor/build/initramfs/base.cpio debug/build/base.cpio
+          copy_if_present vendor/build/initramfs/base-test.cpio debug/build/base-test.cpio
+          copy_if_present vendor/build/kernel/vmlinux32.wasm debug/build/vmlinux32-up.wasm
+          copy_if_present vendor/build/kernel-smp/vmlinux32.wasm debug/build/vmlinux32-smp.wasm
+          copy_if_present vendor/build/kernel/.config debug/build/kernel-up.config
+          copy_if_present vendor/build/kernel-smp/.config debug/build/kernel-smp.config
+          {
+            echo "unkernel release candidate diagnostics"
+            echo "commit: $GITHUB_SHA"
+            echo "ref: $GITHUB_REF"
+            echo "version: ${{ needs.guard.outputs.version }}"
+            echo "smoke tests requested: ${{ needs.guard.outputs.smoke_tests }}"
+            echo
+            echo "The sibling out/ directory contains the complete release candidate."
+            echo "debug/build/ contains the bundle, test initramfs and UP/SMP modules."
+            echo "debug/logs/ contains the build and smoke-test logs."
+            echo
+            echo "From the repository root, with Node and pnpm dependencies installed:"
+            echo "  node js/cli.ts --kernel debug/build/unkernel.wasm --initrd debug/build/base-test.cpio --append 'console=hvc0 rdinit=/usr/bin/kwtest' </dev/null"
+            echo "  node js/cli.ts --no-jit --kernel debug/build/unkernel.wasm --initrd debug/build/base-test.cpio --append 'console=hvc0 rdinit=/usr/bin/kwtest' </dev/null"
+            echo "  node js/cli.ts --smp 2 --kernel debug/build/unkernel.wasm --initrd debug/build/base-test.cpio --append 'console=hvc0 rdinit=/usr/bin/kwtest' </dev/null"
+            echo
+            echo "See debug/logs/ for the corresponding CI output."
+          } > debug/README.txt
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "ref: $GITHUB_REF"
+            clang --version | head -1 || true
+            zig version || true
+            rustc --version || true
+            node --version || true
+            pnpm --version || true
+          } > debug/build-info.txt 2>&1
+      # Upload even after a smoke-test or build failure. The release job below
+      # has an ordinary success dependency on this job, so a failed suite can
+      # never publish to npm or create/update a public GitHub release.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: release-candidate-${{ needs.guard.outputs.version }}
+          path: |
+            out/
+            debug/
+          if-no-files-found: warn
+          retention-days: 30
+  # Every step can run again ("Re-run failed jobs"): the tag, the npm
+  # version and the GitHub release are each skipped when they exist.
+  release:
+    name: Tag, publish to npm and on GitHub
+    needs: [guard, build]
+    # A failed build or smoke-test suite must never reach public publishing.
+    if: needs.guard.outputs.release == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the tag and the GitHub release
+      id-token: write # npm trusted publishing (OIDC, no token) and provenance
+    steps:
+      # History and tags only (no blobs), to find the previous tag for the
+      # release notes.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+          filter: tree:0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-candidate-${{ needs.guard.outputs.version }}
+          path: artifact
+      # A pushed tag exists already; a manual release creates it here, on the
+      # commit that was built. This step is reached only after all smoke tests
+      # passed (build is a required job dependency).
+      - name: Create the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.guard.outputs.version }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --silent 2>/dev/null; then
+            echo "$TAG exists"
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+            echo "created $TAG at $GITHUB_SHA"
+          fi
+      # Trusted publishing needs npm >= 11.5.1 (Node 26 has it). npmjs.com
+      # trusts this workflow file (release.yml) of the upstream repository;
+      # forks publish the GitHub release only.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      # Every release goes to the dist-tag latest. npm refuses to publish a
+      # semver prerelease (every generated version) without an explicit
+      # --tag, hence the flag. Only the upstream repository publishes the
+      # package; a fork that runs this workflow releases on GitHub only.
+      - name: Publish to npm
+        if: github.repository == 'pithings/unkernel'
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          npm --version
+          if [ "$(npm view "unkernel@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+            echo "unkernel@$VERSION is on npm already"
+            exit 0
+          fi
+          npm publish ./artifact/out/unkernel.tgz --access public --provenance --tag latest
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.guard.outputs.version }}
+        run: |
+          # gh uploads the assets to a draft and publishes it after the last
+          # one: a run cut off in between leaves a draft without some of them.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            have="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+            # Replace same-named assets (notably distros.json and page.json),
+            # and remove stale assets left by an earlier full-image release.
+            for f in artifact/out/*; do
+              gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY" --clobber
+            done
+            while IFS= read -r asset; do
+              [ -n "$asset" ] || continue
+              if [ ! -e "artifact/out/$asset" ]; then
+                gh release delete-asset "$TAG" "$asset" --repo "$GITHUB_REPOSITORY" --yes
+              fi
+            done <<< "$have"
+            if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+            fi
+            echo "release $TAG synchronized"
+            exit 0
+          fi
+          # The notes: the diff from the previous v* tag on main's history (an
+          # existing release keeps its notes, which may have been edited).
+          if prev="$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_SHA^" 2>/dev/null)"; then
+            notes="**Full Changelog**: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$prev...$TAG"
+          else
+            notes="**Full Changelog**: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commits/$TAG"
+          fi
+          echo "$notes"
+          gh release create "$TAG" artifact/out/* --repo "$GITHUB_REPOSITORY" \
+            --latest --verify-tag --notes "$notes" --title "$TAG"
