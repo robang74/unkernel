@@ -44,7 +44,9 @@
 #   vk         the guest Vulkan translator build
 #   zig        kwemu build cache
 #   pnpm       by its setup action
-name: Release
+
+name: Base for GPU
+
 on:
   push:
     tags: ["v*"]
