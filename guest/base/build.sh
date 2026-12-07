@@ -68,7 +68,7 @@ mkdir -p "$stage/bin" "$out/base-apk"
 # An apk is gzipped tar segments (signature, control, data); tar reads them
 # as one archive and warns about apk's own pax headers.
 tar -xzf "$dl/$BUSYBOX_STATIC_APK" -C "$out/base-apk" bin/busybox.static 2>/dev/null
-install -m 755 -s "$out/base-apk/bin/busybox.static" "$stage/bin/busybox"
+install -m 755 "$out/base-apk/bin/busybox.static" "$stage/bin/busybox"
 echo "busybox: $(stat -c %s "$stage/bin/busybox") bytes"
 
 rm -rf "$out/base-apk"
