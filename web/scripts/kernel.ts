@@ -12,8 +12,9 @@
 //   2. A local build, when one may be used (localPolicy(): KW_LOCAL=1
 //      forces it, KW_LOCAL=0 forbids it, and by default it is off when CI
 //      or VERCEL is set, whose builds have no vendor/ and must ship a
-//      release): vendor/build/bundle/unkernel.wasm and at least one image
-//      in vendor/build/distro/ (kernel/build.sh base and distro, or all).
+//      release): vendor/build/bundle/unkernel.wasm and any images in
+//      vendor/build/distro/ (kernel/build.sh base; distro images are optional).
+//      With no images, the page boots the base shell (?distro=none).
 //   3. Else the Latest GitHub release of this repository (KW_KERNEL_RELEASE=
 //      <tag>: that one), which must carry page.json (web/scripts/page-assets.ts;
 //      the release workflow attaches it); a release without it (every one
@@ -377,14 +378,14 @@ async function download(r: Resolved, name: string, why: string): Promise<Uint8Ar
 	return bytes;
 }
 
-/** distros.json's content, checked: this checkout's ABI, well-formed entries, at least one image. */
+/** distros.json's content, checked: this checkout's ABI and well-formed entries; an empty list means base shell only. */
 function checkIndex(j: DistrosIndex, tag: string, want: number): IndexEntry[] {
 	if (j.abi !== want) {
 		throw new Error(`release ${tag}: distros.json says kwemu ABI ${j.abi ?? "unknown"}, this checkout's include/kw_emu.h has ${want}: ` +
 			`the release was built for another guest CPU or kernel contract. Cut a release from this checkout first (.github/workflows/release.yml), ` +
 			`build from a local build (KW_LOCAL=1, or KW_KERNEL and KW_DISTROS) or pick a matching release (KW_KERNEL_RELEASE=<tag>)`);
 	}
-	if (!Array.isArray(j.distros) || !j.distros.length) throw new Error(`release ${tag}: distros.json lists no images`);
+	if (!Array.isArray(j.distros)) throw new Error(`release ${tag}: distros.json has no distro list`);
 	for (const d of j.distros) {
 		const m = IMAGE_RE.exec(String(d.file));
 		if (!m || m[1] !== d.name || !Number.isSafeInteger(d.size) || d.size <= 0 || !/^[0-9a-f]{64}$/.test(String(d.sha256)))
@@ -507,12 +508,11 @@ async function withVk(s: PageSource): Promise<PageSource> {
 
 async function choose(): Promise<PageSource> {
 	const kk = process.env.KW_KERNEL, kd = process.env.KW_DISTROS;
-	if (kd === "0") throw new Error("KW_DISTROS=0 is gone: the page always boots a distro image (?distro=none is the base shell)");
+	if (kd === "0") throw new Error("KW_DISTROS=0 is not a directory; use an empty directory for a base-only page (?distro=none)");
 	if (kk || kd) {
 		const base = kk ? path.resolve(kk) : LOCAL_BASE, dir = kd ? path.resolve(kd) : LOCAL_DISTROS;
 		if (!(await isFile(base))) throw new Error(`no base bundle ${base}${kk ? " (KW_KERNEL)" : " (kernel/build.sh base, or KW_KERNEL)"}`);
 		const images = await scanImages(dir);
-		if (!images.length) throw new Error(`no distro images (<name>.erofs) in ${dir}${kd ? " (KW_DISTROS)" : " (kernel/build.sh distro, or KW_DISTROS)"}`);
 		return localSource(base, images, `${[kk && "KW_KERNEL", kd && "KW_DISTROS"].filter(Boolean).join(" and ")} (a local build)`);
 	}
 	const tag = process.env.KW_KERNEL_RELEASE;
@@ -520,9 +520,12 @@ async function choose(): Promise<PageSource> {
 	const policy = localPolicy();
 	let why = policy.why;
 	if (policy.ok) {
-		const images = (await isFile(LOCAL_BASE)) ? await scanImages(LOCAL_DISTROS) : [];
-		if (images.length) return localSource(LOCAL_BASE, images, `a local build in vendor/build, ${policy.why}`);
-		why = !(await isFile(LOCAL_BASE)) ? `no ${rel(LOCAL_BASE)} (kernel/build.sh base)` : `no images in ${rel(LOCAL_DISTROS)} (kernel/build.sh distro)`;
+		const haveBase = await isFile(LOCAL_BASE);
+		if (haveBase) {
+			const images = await scanImages(LOCAL_DISTROS);
+			return localSource(LOCAL_BASE, images, `a local build in vendor/build, ${policy.why}`);
+		}
+		why = `no ${rel(LOCAL_BASE)} (kernel/build.sh base)`;
 	}
 	return releaseSource(why);
 }
