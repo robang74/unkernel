@@ -5,20 +5,23 @@
 # the patched wasm-ld, the UP and SMP kernels, the data-disk template, the
 # self-contained base bundle unkernel.wasm, the guest GL renderer (gl/wasm,
 # virgl.wasm) and the guest Vulkan translator (vk/naga, kwvk-naga.wasm).
-# Build the SDK/npm package, the page assets and their checksums as usual.
+# GL and Vulkan builds are cache-first: valid cached modules are reused; a
+# missing or invalid cache entry triggers only that component's build. A
+# rebuilt GL renderer is staged as virgl.mjs and virgl.wasm; a rebuilt Vulkan
+# translator is staged as kwvk-naga.wasm. Each file is uploaded separately to
+# the GitHub release; a component restored from a valid cache is not uploaded.
+# Build the SDK/npm package and page assets as usual; export only the selected
+# package files, changed GPU assets and local-debugging inputs from the
+# workflow artifact.
 #
-# The release contains:
+# The GitHub release exports:
 #   unkernel.tgz       the complete SDK/npm package (no distro image)
-#   unkernel.wasm      the base bundle: kernel, base initramfs, data disk and
-#                      the SMP patch
-#   distros.json       the matching ABI/base index, with no distro entries
-#   virgl.mjs/.wasm   the guest GL renderer
-#   kwvk-naga.wasm     the guest Vulkan translator
-#   THIRD-PARTY.md     third-party notices
-#   unkernel-up.wasm and unkernel-smp.wasm, split from the bundle for the page
-#   <file>.wasm.gz     a deterministic gzip copy of every .wasm asset
-#   page.json          the page's release manifest (its distro list is empty)
-#   SHA256SUMS         checksums of every release asset above
+#   virgl.mjs          only when the GL renderer is rebuilt
+#   virgl.wasm         only when the GL renderer is rebuilt
+#   kwvk-naga.wasm     only when the Vulkan translator is rebuilt
+# The remaining out/ files are used to assemble and verify the page assets but
+# are not separate release attachments. The selected debug files are uploaded
+# as a workflow artifact, including when a smoke test fails.
 #
 # Debian and Alpine .erofs/.ext4 images, their ids and their build inputs are
 # deliberately neither built nor packed. The SDK and page still support the
@@ -44,16 +47,14 @@
 #   vk         validated guest Vulkan translator output; rebuild on miss/invalid
 #   zig        kwemu build cache
 #   pnpm       by its setup action
-
 name: Base for GPU
-
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
       release:
-        description: Tag this commit and publish a GitHub release (unchecked = build only)
+        description: Tag this commit v<version>-<YYMMDD>-<commit> and publish a GitHub release (unchecked = build only)
         type: boolean
         default: false
       smoke_tests:
@@ -64,7 +65,6 @@ on:
         description: Strip DWARF symbols from the UP and SMP kernel modules before packaging
         type: boolean
         default: true
-
 permissions:
   contents: read
 
@@ -75,7 +75,6 @@ concurrency:
 defaults:
   run:
     shell: bash
-
 jobs:
   guard:
     name: Check the ref and select the version
@@ -138,7 +137,6 @@ jobs:
           echo "smoke_tests=$smoke_tests" >> "$GITHUB_OUTPUT"
           echo "strip_symbols=$strip_symbols" >> "$GITHUB_OUTPUT"
           echo "ok: $GITHUB_REF ($GITHUB_SHA), $([ "$release" = true ] && echo release || echo build-only), smoke tests $([ "$smoke_tests" = true ] && echo enabled || echo skipped), version $version"
-
   build:
     name: Build, package and smoke-test
     needs: guard
@@ -192,7 +190,6 @@ jobs:
             echo "gl=$(printf '%s\n' "$(meson --version)" "$(ninja --version)" | sha256sum | cut -c1-16)"
             echo "rust=$(rustc --version | sha256sum | cut -c1-16)"
           } >> "$GITHUB_OUTPUT"
-
       # RAF: this should faster the Linux kernel compilation by Zig
       - name: Restore Zig build cache
         id: zig
@@ -205,7 +202,6 @@ jobs:
           key: zig-${{ runner.os }}-0.16.0-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**', 'include/**') }}-jit-atomics
           restore-keys: |
             zig-${{ runner.os }}-0.16.0-
-
       # Patched wasm-ld. With vendor/toolchain/bin/wasm-ld present and its
       # stamp (.llvm-patches) matching kernel/patches/llvm, build.sh skips
       # the toolchain step; lld is linked statically against LLVM.
@@ -235,7 +231,6 @@ jobs:
             echo "Building wasm-ld with $(nproc) parallel jobs"
             JOBS="$(nproc)" kernel/build.sh toolchain 2>&1 | tee logs/wasm-ld.log
           fi
-
       - name: Save toolchain
         if: steps.toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -252,7 +247,6 @@ jobs:
           # Base, GL and Vulkan pins only: no guest/distro images or their inputs.
           key: downloads-baseonly-${{ hashFiles('kernel/tools/env.sh', 'kernel/build.sh', 'guest/build.sh', 'guest/base/**', 'guest/lib/**', 'guest/tools/**', 'gl/wasm/**', 'vk/**', 'va/**') }}
           restore-keys: downloads-baseonly-
-
       # Exact key only: build.sh never re-applies the series on an existing
       # kw-arm64-user branch, so a tree with other patches must not be restored.
       - name: Restore the kernel tree
@@ -261,7 +255,6 @@ jobs:
         with:
           path: vendor/src/linux-wasm-kernel
           key: linux-src-${{ steps.keys.outputs.linux }}-${{ hashFiles('kernel/patches/linux/**') }}
-
       # Only from a build of the same tree (same patches, clang and fake-llvm
       # wrapper), so file times order correctly and Kbuild rebuilds incrementally.
       - name: Restore the kernel build
@@ -277,7 +270,6 @@ jobs:
       - name: Drop a kernel build that does not match the source tree
         if: steps.linux-src.outputs.cache-hit != 'true'
         run: rm -rf vendor/build/kernel vendor/build/kernel-smp
-
       # build.sh would run `zig build` itself, whose native artifacts (unused
       # here) target the runner's CPU, and hosted runners vary in CPU model,
       # which invalidates that part of the zig cache. Build for a baseline
@@ -286,7 +278,6 @@ jobs:
         run: |
           zig build -Dkwemu-jit=true -Dcpu=baseline
           zig build -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline --prefix vendor/build/kwemu-smp
-
       # RAF: speed-up the building by Zig
       - name: Save Zig build cache, pre-build
         if: steps.zig.outputs.cache-hit != 'true'
@@ -297,7 +288,6 @@ jobs:
             zig-out
             vendor/build/kwemu-smp
           key: ${{ steps.zig.outputs.cache-primary-key }}
-
       # Both kernels of the one tree: the bundle carries the UP kernel and a
       # patch to the SMP one (kernel/build.sh, bundle.mjs --smp).
       - name: Build the UP and SMP kernels
@@ -314,7 +304,6 @@ jobs:
         with:
           path: vendor/src/linux-wasm-kernel
           key: ${{ steps.linux-src.outputs.cache-primary-key }}
-
       - name: Save the kernel build
         if: steps.kernel-out.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -325,7 +314,6 @@ jobs:
           key: ${{ steps.kernel-out.outputs.cache-primary-key }}
       - name: Install npm dependencies
         run: pnpm install --frozen-lockfile 2>&1 | tee logs/pnpm-install.log
-
       # The template first: the base bundle carries it.
       - name: Build the data-disk template and base bundle
         env:
@@ -339,7 +327,6 @@ jobs:
           test -s vendor/build/initramfs/base-test.cpio
           ls -lh vendor/build/bundle/unkernel.wasm vendor/build/initramfs/base.cpio vendor/build/initramfs/base-test.cpio
           sha256sum vendor/build/bundle/unkernel.wasm
-
       # A base-only release still carries distros.json because page.json and
       # the SDK use it to identify the bundle's ABI and base id. An empty list
       # means "None (base shell)"; no Debian/Alpine image is built or included.
@@ -530,31 +517,22 @@ jobs:
           cmp dist/unkernel.wasm vendor/build/bundle/unkernel.wasm
           cmp dist/virgl.wasm vendor/build/gl-wasm/virgl.wasm
           cmp dist/kwvk-naga.wasm vendor/build/vk/kwvk-naga.wasm
-      # When either GPU cache misses validation, publish a separate companion
-      # package containing the complete, validated GL+Vulkan set. Cache hits
-      # need no companion archive: the normal SDK and page assets still reuse
-      # and carry the unchanged modules.
-      - name: Pack rebuilt GPU components as a companion package
-        if: steps.gl-cache-check.outputs.valid != 'true' || steps.vk-cache-check.outputs.valid != 'true'
-        env:
-          VERSION: ${{ needs.guard.outputs.version }}
-          GL_SOURCE: ${{ steps.gl-cache-check.outputs.valid == 'true' && 'cache' || 'built' }}
-          VK_SOURCE: ${{ steps.vk-cache-check.outputs.valid == 'true' && 'cache' || 'built' }}
+      # Stage only the outputs of GPU components rebuilt because their
+      # restored cache was missing or invalid. GL needs its JS loader and WASM
+      # binary as two independent release assets; Vulkan is one WASM asset.
+      # These files are uploaded separately, never wrapped in another tarball.
+      - name: Stage rebuilt GL renderer assets
+        if: steps.gl-cache-check.outputs.valid != 'true'
         run: |
-          mkdir -p gpu-package out
-          cp vendor/build/gl-wasm/virgl.mjs vendor/build/gl-wasm/virgl.wasm \
-            vendor/build/vk/kwvk-naga.wasm THIRD-PARTY.md gpu-package/
-          {
-            echo "Unkernel optional GPU components"
-            echo "version: $VERSION"
-            echo "commit: $GITHUB_SHA"
-            echo "GL source: $GL_SOURCE"
-            echo "Vulkan source: $VK_SOURCE"
-          } > gpu-package/README.txt
-          (cd gpu-package && sha256sum -- virgl.mjs virgl.wasm kwvk-naga.wasm THIRD-PARTY.md README.txt > SHA256SUMS)
-          tar -czf out/unkernel-gpu.tgz -C gpu-package .
-          test -s out/unkernel-gpu.tgz
-          ls -lh out/unkernel-gpu.tgz
+          mkdir -p gpu-release
+          cp vendor/build/gl-wasm/virgl.mjs vendor/build/gl-wasm/virgl.wasm gpu-release/
+          ls -lh gpu-release/virgl.mjs gpu-release/virgl.wasm
+      - name: Stage rebuilt Vulkan translator asset
+        if: steps.vk-cache-check.outputs.valid != 'true'
+        run: |
+          mkdir -p gpu-release
+          cp vendor/build/vk/kwvk-naga.wasm gpu-release/
+          ls -lh gpu-release/kwvk-naga.wasm
       # Prepare every public release asset before smoke tests. If a test fails,
       # this same candidate plus the test logs and kernels is uploaded as a
       # workflow artifact for local reproduction; it is not publicly released.
@@ -727,7 +705,8 @@ jobs:
             echo "version: ${{ needs.guard.outputs.version }}"
             echo "smoke tests requested: ${{ needs.guard.outputs.smoke_tests }}"
             echo
-            echo "The artifact includes unkernel.tgz and, when rebuilt, unkernel-gpu.tgz."
+            echo "The artifact includes unkernel.tgz and only the GPU files rebuilt after a cache miss/invalid cache."
+            echo "gpu-release/ contains virgl.mjs and virgl.wasm when GL was rebuilt, and kwvk-naga.wasm when Vulkan was rebuilt."
             echo "debug/build/ contains the bundle, base and test initramfs, configs and UP/SMP modules."
             echo "debug/logs/ contains the build and smoke-test logs."
             echo
@@ -754,17 +733,20 @@ jobs:
         if: always()
         with:
           name: release-candidate-${{ needs.guard.outputs.version }}
-          # Keep the exported payload selective: the SDK package, the optional
-          # GPU companion (only on a cache miss/invalid cache), and the files
-          # needed to reproduce/debug the base smoke tests locally.
+          # The Actions artifact is only a transfer container. Export the
+          # selected SDK package, only newly rebuilt GPU component files, and
+          # the local-debugging inputs. The release job uploads each GPU file
+          # as its own GitHub Release asset; no GPU tarball is created.
           path: |
-            out/*.json
             out/unkernel.tgz
-            debug/build/vmlinux32-*p.wasm
-            debug/build/base.cpio
+            gpu-release/*
             debug/build/*.config
-            debug/logs/
+            debug/build/unkernel.wasm
+            debug/build/base.cpio
+            debug/build/base-test.cpio
+            debug/build/vmlinux32-*p.wasm
             debug/*.txt
+            debug/logs/*.log
           if-no-files-found: warn
           retention-days: 30
   # Every step can run again ("Re-run failed jobs"): the tag, the npm
@@ -828,43 +810,72 @@ jobs:
             exit 0
           fi
           npm publish ./artifact/out/unkernel.tgz --access public --provenance --tag latest
-      - name: Publish the GitHub release
+      # Create a draft first for a new tag. If an earlier run already
+      # published this tag, retain its notes and update only the assets below.
+      - name: Ensure the GitHub release exists
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ needs.guard.outputs.version }}
         run: |
-          # gh uploads the assets to a draft and publishes it after the last
-          # one: a run cut off in between leaves a draft without some of them.
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            have="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
-            # Replace same-named packages and remove stale release assets.
-            # The optional GPU companion is retained on a cache-hit rerun.
-            for f in artifact/out/*; do
-              gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY" --clobber
-            done
-            while IFS= read -r asset; do
-              [ -n "$asset" ] || continue
-              if [ ! -e "artifact/out/$asset" ]; then
-                # The GPU companion is emitted only after a cache miss or an
-                # invalid cache. On a cache-hit rerun, retain the already
-                # published companion for this same immutable tag.
-                [ "$asset" = unkernel-gpu.tgz ] && continue
-                gh release delete-asset "$TAG" "$asset" --repo "$GITHUB_REPOSITORY" --yes
-              fi
-            done <<< "$have"
-            if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ]; then
-              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
-            fi
-            echo "release $TAG synchronized"
+            echo "release $TAG already exists; keeping its release notes"
             exit 0
           fi
-          # The notes: the diff from the previous v* tag on main's history (an
-          # existing release keeps its notes, which may have been edited).
           if prev="$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_SHA^" 2>/dev/null)"; then
             notes="**Full Changelog**: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$prev...$TAG"
           else
             notes="**Full Changelog**: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commits/$TAG"
           fi
           echo "$notes"
-          gh release create "$TAG" artifact/out/* --repo "$GITHUB_REPOSITORY" \
-            --latest --verify-tag --notes "$notes" --title "$TAG"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --notes "$notes" --title "$TAG"
+      # The base SDK package is published on every successful release.
+      - name: Upload the SDK package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.guard.outputs.version }}
+        run: |
+          test -s artifact/out/unkernel.tgz
+          gh release upload "$TAG" artifact/out/unkernel.tgz \
+            --repo "$GITHUB_REPOSITORY" --clobber
+      # Upload the GL renderer only when its cache was missing or invalid.
+      # Emscripten's JS loader and WASM binary are separate release assets.
+      - name: Upload rebuilt GL renderer assets
+        if: hashFiles('artifact/gpu-release/virgl.mjs', 'artifact/gpu-release/virgl.wasm') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.guard.outputs.version }}
+        run: |
+          test -s artifact/gpu-release/virgl.mjs
+          test -s artifact/gpu-release/virgl.wasm
+          gh release upload "$TAG" \
+            artifact/gpu-release/virgl.mjs \
+            artifact/gpu-release/virgl.wasm \
+            --repo "$GITHUB_REPOSITORY" --clobber
+      # Upload the Vulkan translator only when its cache was missing or invalid.
+      - name: Upload rebuilt Vulkan translator asset
+        if: hashFiles('artifact/gpu-release/kwvk-naga.wasm') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.guard.outputs.version }}
+        run: |
+          test -s artifact/gpu-release/kwvk-naga.wasm
+          gh release upload "$TAG" artifact/gpu-release/kwvk-naga.wasm \
+            --repo "$GITHUB_REPOSITORY" --clobber
+      # A rerun with valid GPU caches does not upload those unchanged assets;
+      # any corresponding assets already attached to this tag remain intact.
+      # Remove the obsolete combined archive from an older iteration.
+      - name: Finalize the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.guard.outputs.version }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets[].name' | grep -Fxq 'unkernel-gpu.tgz'; then
+            gh release delete-asset "$TAG" unkernel-gpu.tgz \
+              --repo "$GITHUB_REPOSITORY" --yes
+          fi
+          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          fi
+          echo "release $TAG synchronized"
