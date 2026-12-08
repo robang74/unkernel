@@ -40,8 +40,8 @@
 #   linux-src  patched Linux source; key: base commit and kernel patches
 #   kernel-out UP and SMP kernel build directories
 #   downloads  base, GL and Vulkan build downloads; no distro build inputs
-#   gl         the guest GL renderer build
-#   vk         the guest Vulkan translator build
+#   gl         validated guest GL renderer outputs; rebuild on miss/invalid
+#   vk         validated guest Vulkan translator output; rebuild on miss/invalid
 #   zig        kwemu build cache
 #   pnpm       by its setup action
 
@@ -142,6 +142,9 @@ jobs:
   build:
     name: Build, package and smoke-test
     needs: guard
+    permissions:
+      actions: write # remove an exact cache entry only when its files fail validation
+      contents: read
     # Set RELEASE_RUNNER to a larger runner when one is available.
     runs-on: ${{ vars.RELEASE_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 240
@@ -216,7 +219,7 @@ jobs:
             vendor/build/lld22/bin/lld
             vendor/toolchain/bin
           key: toolchain-${{ runner.os }}-${{ steps.keys.outputs.llvm }}-${{ hashFiles('kernel/patches/llvm/**') }}
-          # Legacy key only, but with the same LLVM commit and patch series.
+          # The earlier key (with the clang version), only while that cache exists.
           restore-keys: toolchain-${{ runner.os }}-${{ steps.keys.outputs.llvm }}-${{ steps.keys.outputs.clang }}-${{ hashFiles('kernel/patches/llvm/**') }}
       # A toolchain cached before build.sh stamped it has no stamp, and the
       # kernel build would rebuild it from scratch (no LLVM source or build
@@ -368,20 +371,45 @@ jobs:
           path: |
             vendor/build/gl-wasm
             vendor/src/virglrenderer-wasm
-          key: gl-${{ runner.os }}-${{ steps.keys.outputs.gl }}-${{ hashFiles('gl/wasm/**', 'gl/patches/virglrenderer/**') }}
+          key: gl-${{ runner.os }}-${{ steps.keys.outputs.gl }}-${{ hashFiles('gl/wasm/**', 'gl/patches/virglrenderer/**', 'js/core/gl-gpu.ts') }}
+      # A cache hit is not enough: both Emscripten outputs must be present, the
+      # JS module must parse, and the WASM must be accepted by the host engine.
+      - name: Validate restored GL renderer
+        id: gl-cache-check
+        env:
+          CACHE_HIT: ${{ steps.gl-cache.outputs.cache-hit }}
+        run: |
+          valid=false
+          if [ "$CACHE_HIT" = true ] && [ -s vendor/build/gl-wasm/virgl.mjs ] && [ -s vendor/build/gl-wasm/virgl.wasm ]; then
+            if node --check vendor/build/gl-wasm/virgl.mjs &&
+               node --input-type=module -e 'import { readFile } from "node:fs/promises"; await WebAssembly.compile(await readFile(process.argv.at(-1)));' vendor/build/gl-wasm/virgl.wasm; then
+              valid=true
+            fi
+          fi
+          echo "valid=$valid" >> "$GITHUB_OUTPUT"
+          if [ "$valid" = true ]; then
+            echo "GL renderer cache is valid; reusing virgl.mjs and virgl.wasm"
+          else
+            echo "GL renderer cache is missing or invalid; rebuilding it"
+          fi
+      # Cache entries are immutable. If an exact hit is corrupt, remove that
+      # one key so the rebuilt output can be saved under the same source key.
+      - name: Delete invalid GL renderer cache
+        if: steps.gl-cache.outputs.cache-hit == 'true' && steps.gl-cache-check.outputs.valid != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: gl-${{ runner.os }}-${{ steps.keys.outputs.gl }}-${{ hashFiles('gl/wasm/**', 'gl/patches/virglrenderer/**', 'js/core/gl-gpu.ts') }}
+        run: gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=$CACHE_KEY"
+      - name: Remove an invalid GL renderer build
+        if: steps.gl-cache-check.outputs.valid != 'true'
+        run: rm -rf vendor/build/gl-wasm vendor/src/virglrenderer-wasm
       - name: Build the GL renderer
+        if: steps.gl-cache-check.outputs.valid != 'true'
         run: |
           gl/wasm/build.sh 2>&1 | tee logs/gl-renderer.log
+          test -s vendor/build/gl-wasm/virgl.mjs
+          test -s vendor/build/gl-wasm/virgl.wasm
           ls -lh vendor/build/gl-wasm/virgl.mjs vendor/build/gl-wasm/virgl.wasm
-      # RAF: caching the GL renderer build for speeding up release process
-      - name: Save GL renderer build
-        if: steps.gl-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            vendor/build/gl-wasm
-            vendor/src/virglrenderer-wasm
-          key: ${{ steps.gl-cache.outputs.cache-primary-key }}
       # The guest Vulkan translator's SPIR-V to WGSL translator the package
       # carries (dist/kwvk-naga.wasm): naga for wasm32, its crates pinned by
       # vk/naga/Cargo.lock. The base above carries the ICD built by vk/build.sh
@@ -393,22 +421,61 @@ jobs:
           path: |
             vendor/build/vk/naga-target
             vendor/build/vk/kwvk-naga.wasm
-          key: vk-naga-${{ runner.os }}-${{ steps.keys.outputs.rust }}-${{ hashFiles('vk/naga/**') }}
+          key: vk-naga-${{ runner.os }}-${{ steps.keys.outputs.rust }}-${{ hashFiles('vk/naga/**', 'vk/build.sh', 'kernel/tools/env.sh', 'kernel/build.sh') }}
+      # Check the restored translator itself, not just the cache-hit flag.
+      - name: Validate restored Vulkan translator
+        id: vk-cache-check
+        env:
+          CACHE_HIT: ${{ steps.vk-cache.outputs.cache-hit }}
+        run: |
+          valid=false
+          if [ "$CACHE_HIT" = true ] && [ -s vendor/build/vk/kwvk-naga.wasm ]; then
+            if node --input-type=module -e 'import { readFile } from "node:fs/promises"; await WebAssembly.compile(await readFile(process.argv.at(-1)));' vendor/build/vk/kwvk-naga.wasm; then
+              valid=true
+            fi
+          fi
+          echo "valid=$valid" >> "$GITHUB_OUTPUT"
+          if [ "$valid" = true ]; then
+            echo "Vulkan translator cache is valid; reusing kwvk-naga.wasm"
+          else
+            echo "Vulkan translator cache is missing or invalid; rebuilding it"
+          fi
+      - name: Delete invalid Vulkan translator cache
+        if: steps.vk-cache.outputs.cache-hit == 'true' && steps.vk-cache-check.outputs.valid != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: vk-naga-${{ runner.os }}-${{ steps.keys.outputs.rust }}-${{ hashFiles('vk/naga/**', 'vk/build.sh', 'kernel/tools/env.sh', 'kernel/build.sh') }}
+        run: gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=$CACHE_KEY"
+      - name: Remove an invalid Vulkan translator build
+        if: steps.vk-cache-check.outputs.valid != 'true'
+        run: rm -rf vendor/build/vk/naga-target vendor/build/vk/kwvk-naga.wasm
       - name: Build the Vulkan translator
+        if: steps.vk-cache-check.outputs.valid != 'true'
         run: |
           rustup target add wasm32-unknown-unknown
           echo "Parallelising the Cargo naga build"
           CARGO_BUILD_JOBS="$(nproc)" vk/build.sh naga 2>&1 | tee logs/vulkan-translator.log
+          test -s vendor/build/vk/kwvk-naga.wasm
           ls -lh vendor/build/vk/kwvk-naga.wasm
-      # RAF: caching the Vulkan translator build for speeding up release process
-      - name: Save Vulkan translator build
-        if: steps.vk-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            vendor/build/vk/naga-target
-            vendor/build/vk/kwvk-naga.wasm
-          key: ${{ steps.vk-cache.outputs.cache-primary-key }}
+      # Validate the final outputs after either restoring or building them.
+      # This is deliberately separate from the cache-hit checks: a fresh build
+      # must pass the same file-format checks before packaging and smoke tests.
+      - name: Validate GL and Vulkan artifacts
+        run: |
+          test -s vendor/build/gl-wasm/virgl.mjs
+          test -s vendor/build/gl-wasm/virgl.wasm
+          test -s vendor/build/vk/kwvk-naga.wasm
+          node --check vendor/build/gl-wasm/virgl.mjs
+          node --input-type=module - <<'NODE'
+          import { readFile } from 'node:fs/promises';
+          for (const file of [
+            'vendor/build/gl-wasm/virgl.wasm',
+            'vendor/build/vk/kwvk-naga.wasm',
+          ]) {
+            await WebAssembly.compile(await readFile(file));
+            console.log(`valid WebAssembly: ${file}`);
+          }
+          NODE
       - name: Save build downloads
         if: steps.downloads.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -450,8 +517,9 @@ jobs:
             mv "$tmp" "$f"
           done
       # The SDK package carries the base bundle, GL renderer and Vulkan
-      # translator. The distro images are fetched separately by tag and are
-      # absent from this release; the base shell works without them.
+      # translator. GL and Vulkan arrive here from a validated cache or from
+      # their conditional rebuild above. Distro images are absent; the base
+      # shell works without them.
       - name: Build the SDK/package
         env:
           VERSION: ${{ needs.guard.outputs.version }}
@@ -462,6 +530,31 @@ jobs:
           cmp dist/unkernel.wasm vendor/build/bundle/unkernel.wasm
           cmp dist/virgl.wasm vendor/build/gl-wasm/virgl.wasm
           cmp dist/kwvk-naga.wasm vendor/build/vk/kwvk-naga.wasm
+      # When either GPU cache misses validation, publish a separate companion
+      # package containing the complete, validated GL+Vulkan set. Cache hits
+      # need no companion archive: the normal SDK and page assets still reuse
+      # and carry the unchanged modules.
+      - name: Pack rebuilt GPU components as a companion package
+        if: steps.gl-cache-check.outputs.valid != 'true' || steps.vk-cache-check.outputs.valid != 'true'
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+          GL_SOURCE: ${{ steps.gl-cache-check.outputs.valid == 'true' && 'cache' || 'built' }}
+          VK_SOURCE: ${{ steps.vk-cache-check.outputs.valid == 'true' && 'cache' || 'built' }}
+        run: |
+          mkdir -p gpu-package out
+          cp vendor/build/gl-wasm/virgl.mjs vendor/build/gl-wasm/virgl.wasm \
+            vendor/build/vk/kwvk-naga.wasm THIRD-PARTY.md gpu-package/
+          {
+            echo "Unkernel optional GPU components"
+            echo "version: $VERSION"
+            echo "commit: $GITHUB_SHA"
+            echo "GL source: $GL_SOURCE"
+            echo "Vulkan source: $VK_SOURCE"
+          } > gpu-package/README.txt
+          (cd gpu-package && sha256sum -- virgl.mjs virgl.wasm kwvk-naga.wasm THIRD-PARTY.md README.txt > SHA256SUMS)
+          tar -czf out/unkernel-gpu.tgz -C gpu-package .
+          test -s out/unkernel-gpu.tgz
+          ls -lh out/unkernel-gpu.tgz
       # Prepare every public release asset before smoke tests. If a test fails,
       # this same candidate plus the test logs and kernels is uploaded as a
       # workflow artifact for local reproduction; it is not publicly released.
@@ -546,11 +639,11 @@ jobs:
             node js/cli.ts --timeout 900 --no-jit --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
               --append "console=hvc0 rdinit=/usr/bin/kwtest" </dev/null
           run_test kwtest-smp 'kwtest: 0 failure(s)' \
-            node js/cli.ts --timeout 900 --smp 2 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+            node js/cli.ts --timeout 900 --cpus 2 --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
               --append "console=hvc0 rdinit=/usr/bin/kwtest" </dev/null
           for cpus in 1 2; do
             run_test "abitest-${cpus}cpu" 'abitest: 0 failure(s)' \
-              node js/cli.ts --timeout 300 --smp "$cpus" --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
+              node js/cli.ts --timeout 300 --cpus "$cpus" --kernel vendor/build/bundle/unkernel.wasm --initrd base-test \
                 --append "console=hvc0 rdinit=/usr/bin/abitest" </dev/null
           done
           run_test typecheck '' pnpm typecheck
@@ -560,6 +653,8 @@ jobs:
           run_test sdk-http '' pnpm test:http
           run_test sdk-9p '' pnpm test:9p
           run_test sdk-jit '' pnpm test:jit
+          run_test sdk-gl-gpu '' pnpm test:gl-gpu
+          run_test sdk-vulkan '' pnpm test:vk
           # This downloader suite uses local fixtures, not the distro images.
           run_test sdk-distro-fetch '' pnpm test:distro-fetch
           # The page must accept a local base bundle with an empty distro
@@ -584,6 +679,27 @@ jobs:
             exit 1
           fi
           echo "all smoke tests passed"
+      # Cache newly built GPU outputs only after the smoke-test suite succeeds.
+      # A failed Vulkan translator test must not turn a structurally valid but
+      # unusable module into the next run's trusted cache entry.
+      # RAF: cache the GL renderer only after its outputs and the smoke suite validate
+      - name: Save GL renderer build
+        if: steps.gl-cache-check.outputs.valid != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/build/gl-wasm
+            vendor/src/virglrenderer-wasm
+          key: ${{ steps.gl-cache.outputs.cache-primary-key }}
+      # RAF: cache the Vulkan translator only after its outputs and the smoke suite validate
+      - name: Save Vulkan translator build
+        if: steps.vk-cache-check.outputs.valid != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/build/vk/naga-target
+            vendor/build/vk/kwvk-naga.wasm
+          key: ${{ steps.vk-cache.outputs.cache-primary-key }}
       # Always collect enough to reproduce the base tests locally, including
       # the test initramfs and the lowered UP/SMP modules used by kernel tests.
       - name: Collect local debugging files
@@ -611,14 +727,14 @@ jobs:
             echo "version: ${{ needs.guard.outputs.version }}"
             echo "smoke tests requested: ${{ needs.guard.outputs.smoke_tests }}"
             echo
-            echo "The sibling out/ directory contains the complete release candidate."
-            echo "debug/build/ contains the bundle, test initramfs and UP/SMP modules."
+            echo "The artifact includes unkernel.tgz and, when rebuilt, unkernel-gpu.tgz."
+            echo "debug/build/ contains the bundle, base and test initramfs, configs and UP/SMP modules."
             echo "debug/logs/ contains the build and smoke-test logs."
             echo
             echo "From the repository root, with Node and pnpm dependencies installed:"
             echo "  node js/cli.ts --kernel debug/build/unkernel.wasm --initrd debug/build/base-test.cpio --append 'console=hvc0 rdinit=/usr/bin/kwtest' </dev/null"
             echo "  node js/cli.ts --no-jit --kernel debug/build/unkernel.wasm --initrd debug/build/base-test.cpio --append 'console=hvc0 rdinit=/usr/bin/kwtest' </dev/null"
-            echo "  node js/cli.ts --smp 2 --kernel debug/build/unkernel.wasm --initrd debug/build/base-test.cpio --append 'console=hvc0 rdinit=/usr/bin/kwtest' </dev/null"
+            echo "  node js/cli.ts --cpus 2 --kernel debug/build/unkernel.wasm --initrd debug/build/base-test.cpio --append 'console=hvc0 rdinit=/usr/bin/kwtest' </dev/null"
             echo
             echo "See debug/logs/ for the corresponding CI output."
           } > debug/README.txt
@@ -638,6 +754,9 @@ jobs:
         if: always()
         with:
           name: release-candidate-${{ needs.guard.outputs.version }}
+          # Keep the exported payload selective: the SDK package, the optional
+          # GPU companion (only on a cache miss/invalid cache), and the files
+          # needed to reproduce/debug the base smoke tests locally.
           path: |
             out/*.json
             out/unkernel.tgz
@@ -718,14 +837,18 @@ jobs:
           # one: a run cut off in between leaves a draft without some of them.
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             have="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
-            # Replace same-named assets (notably distros.json and page.json),
-            # and remove stale assets left by an earlier full-image release.
+            # Replace same-named packages and remove stale release assets.
+            # The optional GPU companion is retained on a cache-hit rerun.
             for f in artifact/out/*; do
               gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY" --clobber
             done
             while IFS= read -r asset; do
               [ -n "$asset" ] || continue
               if [ ! -e "artifact/out/$asset" ]; then
+                # The GPU companion is emitted only after a cache miss or an
+                # invalid cache. On a cache-hit rerun, retain the already
+                # published companion for this same immutable tag.
+                [ "$asset" = unkernel-gpu.tgz ] && continue
                 gh release delete-asset "$TAG" "$asset" --repo "$GITHUB_REPOSITORY" --yes
               fi
             done <<< "$have"
