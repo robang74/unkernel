@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+# Copyright (C) 2026 Roberto A. Foglietta <roberto.foglietta@gmail.com>
 #
 # Release: build everything from source except the Debian and Alpine images:
 # the patched wasm-ld, the UP and SMP kernels, the data-disk template, the
@@ -45,7 +46,7 @@
 #   downloads  base, GL and Vulkan build downloads; no distro build inputs
 #   gl         validated guest GL renderer outputs; rebuild on miss/invalid
 #   vk         validated guest Vulkan translator output; rebuild on miss/invalid
-#   zig        kwemu build cache
+#   kwemu      validated UP/SMP static libraries and Zig build cache
 #   pnpm       by its setup action
 name: Base for GPU
 on:
@@ -190,18 +191,54 @@ jobs:
             echo "gl=$(printf '%s\n' "$(meson --version)" "$(ninja --version)" | sha256sum | cut -c1-16)"
             echo "rust=$(rustc --version | sha256sum | cut -c1-16)"
           } >> "$GITHUB_OUTPUT"
-      # RAF: this should faster the Linux kernel compilation by Zig
-      - name: Restore Zig build cache
-        id: zig
+      # kwemu is linked into both kernel variants. Restore its UP and SMP
+      # libraries together, but accept only an exact source/toolchain/options
+      # key: a stale partial Zig cache must never supply a kernel library.
+      - name: Restore kwemu build cache
+        id: kwemu
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             .zig-cache
             zig-out
             vendor/build/kwemu-smp
-          key: zig-${{ runner.os }}-0.16.0-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**', 'include/**') }}-jit-atomics
-          restore-keys: |
-            zig-${{ runner.os }}-0.16.0-
+          key: kwemu-${{ runner.os }}-zig-0.16.0-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**', 'include/**', 'test/**') }}-baseline-jit-up-smp-atomics
+      # A cache hit is usable only when both static libraries are present and
+      # readable as archives. This also catches incomplete/corrupt cache data.
+      - name: Validate cached kwemu libraries
+        id: kwemu-cache-check
+        env:
+          CACHE_HIT: ${{ steps.kwemu.outputs.cache-hit }}
+        run: |
+          valid=false
+          check_archive() {
+            local archive="$1"
+            local members
+            [ -s "$archive" ] || return 1
+            members="$(llvm-ar t "$archive")" || return 1
+            [ -n "$members" ] || return 1
+            llvm-nm "$archive" >/dev/null 2>&1
+          }
+          if [ "$CACHE_HIT" = true ] && \
+             check_archive zig-out/lib/libkwemu.a && \
+             check_archive vendor/build/kwemu-smp/lib/libkwemu.a; then
+            valid=true
+            echo "Both kwemu libraries are valid; reusing the exact-key cache"
+          else
+            echo "kwemu cache is missing or invalid; rebuilding UP and SMP libraries"
+          fi
+          echo "valid=$valid" >> "$GITHUB_OUTPUT"
+      # Cache entries are immutable. If the exact-key entry is corrupt, remove
+      # it before saving the rebuilt libraries under the same key.
+      - name: Delete invalid kwemu cache
+        if: steps.kwemu.outputs.cache-hit == 'true' && steps.kwemu-cache-check.outputs.valid != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.kwemu.outputs.cache-primary-key }}
+        run: gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=$CACHE_KEY"
+      - name: Remove incomplete kwemu build outputs
+        if: steps.kwemu-cache-check.outputs.valid != 'true'
+        run: rm -rf .zig-cache zig-out vendor/build/kwemu-smp
       # Patched wasm-ld. With vendor/toolchain/bin/wasm-ld present and its
       # stamp (.llvm-patches) matching kernel/patches/llvm, build.sh skips
       # the toolchain step; lld is linked statically against LLVM.
@@ -272,22 +309,36 @@ jobs:
         run: rm -rf vendor/build/kernel vendor/build/kernel-smp
       # build.sh would run `zig build` itself, whose native artifacts (unused
       # here) target the runner's CPU, and hosted runners vary in CPU model,
-      # which invalidates that part of the zig cache. Build for a baseline
-      # CPU instead and hand build.sh the library.
+      # which invalidates that part of the Zig cache. Build for a baseline
+      # CPU instead and hand build.sh the library. Kernel-only changes therefore
+      # reuse the two libraries without invoking Zig again.
       - name: Build kwemu
+        if: steps.kwemu-cache-check.outputs.valid != 'true'
         run: |
           zig build -Dkwemu-jit=true -Dcpu=baseline
           zig build -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline --prefix vendor/build/kwemu-smp
-      # RAF: speed-up the building by Zig
-      - name: Save Zig build cache, pre-build
-        if: steps.zig.outputs.cache-hit != 'true'
+      # Validate fresh outputs too; only a complete pair may enter the cache
+      # or be linked into the UP/SMP kernels.
+      - name: Validate built kwemu libraries
+        run: |
+          set -euo pipefail
+          for archive in zig-out/lib/libkwemu.a vendor/build/kwemu-smp/lib/libkwemu.a; do
+            test -s "$archive"
+            llvm-ar t "$archive" | grep -q .
+            llvm-nm "$archive" >/dev/null
+            ls -lh "$archive"
+          done
+      # Save the two kwemu variants immediately after validation, so they
+      # survive a later kernel build or smoke-test failure.
+      - name: Save kwemu build cache
+        if: steps.kwemu-cache-check.outputs.valid != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             .zig-cache
             zig-out
             vendor/build/kwemu-smp
-          key: ${{ steps.zig.outputs.cache-primary-key }}
+          key: ${{ steps.kwemu.outputs.cache-primary-key }}
       # Both kernels of the one tree: the bundle carries the UP kernel and a
       # patch to the SMP one (kernel/build.sh, bundle.mjs --smp).
       - name: Build the UP and SMP kernels
