@@ -789,15 +789,15 @@ jobs:
           # the local-debugging inputs. The release job uploads each GPU file
           # as its own GitHub Release asset; no GPU tarball is created.
           path: |
+            out/*.json
             out/unkernel.tgz
-            gpu-release/*
             debug/build/*.config
             debug/build/unkernel.wasm
             debug/build/base.cpio
             debug/build/base-test.cpio
             debug/build/vmlinux32-*p.wasm
             debug/*.txt
-            debug/logs/*.log
+            debug/logs/
           if-no-files-found: warn
           retention-days: 30
   # Every step can run again ("Re-run failed jobs"): the tag, the npm
