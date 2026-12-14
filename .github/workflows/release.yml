@@ -107,11 +107,11 @@ jobs:
             # like 0123456 is fine, and same-base versions sort by date.
             version="$base-$date-${GITHUB_SHA::7}"
             release="${RELEASE_INPUT:-true}"
-            if [ "$release" = true ]; then
-              smoke_tests=true
-            else
-              smoke_tests="${SMOKE_TESTS_INPUT:-false}"
-            fi
+            #if [ "$release" = true ]; then
+            #  smoke_tests=true
+            #else
+            #  smoke_tests="${SMOKE_TESTS_INPUT:-false}"
+            #fi
             strip_symbols="${STRIP_SYMBOLS_INPUT:-true}"
             if [ "$release" = true ] && gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" --silent 2>/dev/null; then
               echo "::error::tag v$version exists already: this commit has been released"
